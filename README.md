@@ -75,7 +75,39 @@ Each agent does only its own job. Ask the recorder for minutes and it points you
    Register-ScheduledTask -TaskName MeetingNotesCallWatcher -Action $a -Trigger (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME") -Settings $s
    Start-ScheduledTask MeetingNotesCallWatcher
    ```
-5. Create your glossary (see below). This is what makes the minutes use your team's acronyms correctly.
+5. Set up Windows Live Captions once (see below).
+6. Create your glossary (see below). This is what makes the minutes use your team's acronyms correctly.
+
+## Live captions (Windows Live Captions)
+
+The recorder uses the Live Captions feature built into Windows 11 (22H2 or later) for the other side of the call, instead of the earlier Python caption window (`captions.py`) with Whisper.
+
+| | Before | Now |
+|---|---|---|
+| On screen | `captions.py` window at the bottom | Windows Live Captions bar at the top |
+| `[Them]` lines | Whisper, about 3 to 6 seconds after a pause; fell further behind when the CPU was busy | Live Captions, shown as people speak |
+| `[Me]` lines | Whisper | Whisper (unchanged) |
+| CPU | Whisper runs for both sides | Whisper runs for your microphone only |
+
+### One-time setup
+
+1. Press **Win + Ctrl + L** to open Live Captions. Click **Yes, continue** on the privacy prompt. Speech is processed on your PC.
+2. Click the gear icon, then **Change language**, and pick the language of your meetings, for example **Chinese (Simplified)**. Wait for the language file to download.
+3. Leave **Include microphone audio** off. Your microphone is transcribed by Whisper, and turning it on would put your words in `[Them]` lines.
+
+### How it works
+
+- When a recording starts (Record on a call notice, or `start`), `mic_notes.py` opens Live Captions if it is not open and starts `livecaptions_reader.ps1`. That script reads the caption text twice a second through Windows UI Automation.
+- `livecaptions.py` turns the rolling caption text into finished sentences and writes each one once as a `[Them]` line. A sentence still being spoken is written after 2 seconds without change.
+- The log line `Them side: Windows Live Captions` in `notes/.log.txt` confirms it is in use.
+- If Live Captions is closed during a meeting, the recorder reopens it within about 10 seconds. A few seconds of the other side can be missing.
+- If Live Captions cannot be read (not installed, or no window within 15 seconds), the log shows `Live Captions unavailable; Them side uses Whisper` and the recorder works as before.
+
+### Limits
+
+- Live Captions recognises one language at a time, the one in its settings. `start language zh` does not change it; set it in Live Captions before the meeting. Mixed Chinese and English is weaker.
+- Do not close the Live Captions bar during a meeting. You can move or resize it.
+- To use the old way for one recording, run `python mic_notes.py --them-engine whisper`. To see the old caption window, say `start with captions`.
 
 ## Create your glossary
 
@@ -98,7 +130,7 @@ After each meeting, the minutes agent adds acronyms it did not recognize to the 
 
 1. Join the call. A "Record this call?" notice appears in the top-right corner.
 2. Tell everyone on the call, then click **Record**. "Not now", closing the notice, or no answer within 2 minutes means that call is not recorded.
-3. The caption window opens. About a minute after the first words, the "Live Q&A" window opens.
+3. Windows Live Captions opens at the top of the screen. About a minute after the first words, the "Live Q&A" window opens. You can close the Live Q&A window; it stays closed for the rest of that meeting.
 4. Hang up. The recording stops 15 seconds after the call ends. The "Meeting minutes ready" notice follows.
 
 How calls are detected:
@@ -108,20 +140,20 @@ How calls are detected:
 
 ### Any other meeting (by chat)
 
-1. Open a chat with `meeting-recorder-cn` and type `start`. The first caption takes 20 to 30 seconds while the speech model loads.
+1. Open a chat with `meeting-recorder-cn` and type `start`. Recording begins after 20 to 30 seconds while the speech model loads.
 2. Type `stop` when the meeting ends. The Q&A and minutes agents take over on their own.
 
 ### Chat with the team
 
 | Ask | Agent | Example |
 |-----|-------|---------|
-| Start or stop recording | `meeting-recorder-cn` | `start`, `start language zh`, `start without captions`, `start, no live Q&A`, `stop` |
+| Start or stop recording | `meeting-recorder-cn` | `start`, `start language zh`, `start with captions`, `start, no live Q&A`, `stop` |
 | Questions so far | `meeting-qa-cn` | `questions so far`, `show Q&A` |
 | Minutes again | `meeting-minutes-cn` | `summarize my notes`, `summarize 2026-11-17_1132.md` |
 | Teach an acronym | `meeting-minutes-cn` | `SPO means Sales Planning Office` |
 
-- `start language zh` sets the language. Without it, the recorder detects the language itself. Other codes work too, for example `ja` or `en`.
-- `start without captions` turns off the caption window and uses longer phrases for better accuracy.
+- `start language zh` sets Whisper's language for your microphone. Without it, Whisper detects the language itself. Other codes work too, for example `ja` or `en`. The other side follows the language set in Live Captions.
+- `start with captions` also opens the old caption window, which shows both `[Me]` and `[Them]` lines.
 - `start, no live Q&A` skips the live Q&A passes. The Q&A agent then runs once, after the meeting.
 
 ## Options
@@ -140,6 +172,7 @@ python mic_notes.py --model base --out notes/my-meeting.md
 | `--language` | auto | Language code. Setting it avoids wrong guesses on quiet moments |
 | `--no-speaker` | off | Record the microphone only |
 | `--save-audio` | off | Also save the audio as WAV files in `notes/audio/` |
+| `--them-engine` | `livecaptions` | `livecaptions` or `whisper`: what transcribes the other side. Falls back to `whisper` when Live Captions cannot be read |
 | `--out` | `notes/<timestamp>.md` | Output file |
 
 Stop it with Ctrl+C, or by creating `notes/.stop`.
@@ -149,7 +182,7 @@ Stop it with Ctrl+C, or by creating `notes/.stop`.
 - **Use a headset.** With open speakers, the microphone also hears the speakers and lines get duplicated.
 - **Default device only.** Speaker capture uses whichever device is your Windows default output when recording starts. If the call plays through a different device, the other side is not recorded. Set the device first.
 - **Lines are tagged.** `[Me]` is your microphone. `[Them]` is the speaker output, such as the other side of a call. It does not identify individual speakers.
-- **Captions lag a little.** Each phrase is transcribed when the speaker pauses, so captions appear about 3 to 6 seconds after a phrase starts.
+- **Captions.** The other side shows in Live Captions as people speak. Your own `[Me]` lines reach the transcript about 3 to 6 seconds after you pause. When the CPU is busy, Whisper merges waiting phrases into one call, so it catches up instead of falling further behind.
 - **Live Q&A has two speeds.** New questions show within about 5 seconds under "Possible questions (spotted just now, not checked yet)". These come from keyword spotting (English and Mandarin, from `live_items.py`), so expect some misses and some chatter. The agent's pass then checks them, drops false ones, and adds the answers. Run `python test_live_qa.py` to check the window logic. Each Q&A pass runs a Kiro agent and takes about 35 to 50 seconds, so a question shows up about 40 to 90 seconds after it is asked. The watcher runs these passes with `meeting-team-runner` (no MCP servers, file tools only), which skips loading your MCP servers. If that fails, it falls back to the default `kiro-cli` setup on its own. A run that has not finished after 2.5 minutes (5 for the final pass and minutes) is stopped, so one stuck run cannot block the rest.
 - **Accuracy varies.** Mixed languages and technical terms are the weakest area. Use `language zh` (or another code) for better results. The `small` model is more accurate but takes about 5 seconds per phrase on a typical laptop CPU, too slow for live captions. A glossary helps with acronyms.
 - **Screen sharing.** The caption, Live Q&A and notice windows are visible if you share your whole screen.
@@ -169,5 +202,6 @@ This tool records other people's voices. Check your company's policy and get con
 | "Speaker capture unavailable" in the log | Only the microphone is recorded. Check that a default output device is set in Windows sound settings |
 | Strange text in the wrong language | Start with `start language <code>`. Auto-detect can guess wrong on silence or noise |
 | Recording will not stop | The recorder agent and the watcher wait 90 seconds, then end the process. The last few seconds may be missing |
-| No captions appear | Wait 30 seconds for the model to load. Check that `captions.py` is in the tool folder |
+| No `[Them]` lines, or Live Captions shows nonsense | Check Live Captions is set to the meeting's language (gear icon > Change language). Check `notes/.log.txt` says `Them side: Windows Live Captions` |
+| Live Captions does not open | Press Win + Ctrl + L once and accept the privacy prompt. Needs Windows 11 22H2 or later |
 | Turn the watcher off | `Unregister-ScheduledTask MeetingNotesCallWatcher`, then end the `pythonw` process |
