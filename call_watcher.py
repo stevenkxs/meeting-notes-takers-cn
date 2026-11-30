@@ -118,7 +118,7 @@ def start_recording():
         p = subprocess.Popen([str(PYTHON), "-u", str(TOOL / "mic_notes.py"), "--model", "base", "--out", str(out)],
                              cwd=TOOL, stdout=lo, stderr=le, creationflags=NO_WINDOW)
     REC.write_text(f"{out}\n{p.pid}", encoding="utf-8")
-    subprocess.Popen([sys.executable, str(TOOL / "captions.py"), str(out)], cwd=TOOL, creationflags=NO_WINDOW)
+    # No captions.py window: Windows Live Captions already shows the other side on screen.
     log(f"recording -> {out} (pid {p.pid})")
     return out, p
 
@@ -186,6 +186,7 @@ class Team:
         self.qa_size = -1
         self.win = self.box = None
         self.win_t, self.win_mtime = None, None
+        self.qa_dismissed = None  # meeting whose Live Q&A window the user closed
 
     def step(self):
         now = time.time()
@@ -253,7 +254,7 @@ class Team:
     def show_qa(self):
         """Show <t>.qa.md for the meeting being recorded or being finished."""
         t = self.live if (self.live and not self.no_live) else (self.job_t if self.job_kind in ("final", "minutes") else None)
-        if t is None:
+        if t is None or t == self.qa_dismissed:  # closed by the user: stay closed for this meeting
             return
         if self.win is None:
             w = self.win = tk.Toplevel(self.root, bg=DARK)
@@ -263,7 +264,7 @@ class Team:
             w.geometry(f"460x420+{w.winfo_screenwidth() - 480}+230")
             self.box = tk.Text(w, fg=TEXT, bg=DARK, font=("Segoe UI", 11), wrap="word", relief="flat", padx=12, pady=10)
             self.box.pack(fill="both", expand=True)
-            w.protocol("WM_DELETE_WINDOW", self.close_window)
+            w.protocol("WM_DELETE_WINDOW", lambda t=t: (setattr(self, "qa_dismissed", t), self.close_window()))
             self.win_t = self.win_mtime = self.win_size = None
         qa = t.with_suffix(".qa.md")
         mtime = qa.stat().st_mtime if qa.exists() else None

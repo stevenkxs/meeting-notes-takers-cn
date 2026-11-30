@@ -37,6 +37,7 @@ PAUSE_RATIO = 0.3
 # Each transcription costs ~1 s on CPU however short the audio, so a pause only ends a phrase
 # once it is this old. Many tiny phrases would otherwise queue up and add delay.
 MIN_PHRASE = 2.0
+MERGE_MAX = 24  # seconds of queued audio merged into one transcription when behind
 # Redirected stdout defaults to the system code page (GBK here) and crashes on other scripts.
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -49,6 +50,8 @@ p.add_argument("--language", default=None, help="e.g. en, zh; default auto-detec
 p.add_argument("--no-speaker", action="store_true", help="record the microphone only")
 p.add_argument("--save-audio", action="store_true",
                help="also save notes/audio/<name>_me.wav and _them.wav")
+p.add_argument("--them-engine", choices=("livecaptions", "whisper"), default="livecaptions",
+               help="transcribe the speaker side with Windows Live Captions (falls back to Whisper)")
 args = p.parse_args()
 out = Path(args.out)
 out.parent.mkdir(parents=True, exist_ok=True)
@@ -88,10 +91,24 @@ class Wav:
         self.n += len(chunk)
 def on_mic(indata, frames, t, status):
     audio_q.put(("Me", indata[:, 0].copy(), time.time()))
-# --- speaker loopback (WASAPI) ---
+write_lock = threading.Lock()
+def write_line(ts, label, text):
+    line = f"- **{datetime.fromtimestamp(ts):%H:%M:%S}** [{label}] {text}"
+    with write_lock:
+        with out.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        print(line)
+# --- speaker side through Windows Live Captions: streams as people speak and spares the CPU ---
+lc_stop = None
+if not args.no_speaker and args.them_engine == "livecaptions":
+    import livecaptions
+    lc_stop = livecaptions.start(lambda ts, text: write_line(ts, "Them", text), os.getpid())
+    print("Them side: Windows Live Captions" if lc_stop else "Live Captions unavailable; Them side uses Whisper")
+TRANSCRIBE = ("Me",) if lc_stop else LABELS  # sources Whisper transcribes
+# --- speaker loopback (WASAPI), for Whisper or for --save-audio ---
 pa = None
 loop_stream = None
-if not args.no_speaker:
+if not args.no_speaker and (not lc_stop or args.save_audio):
     try:
         pa = pyaudio.PyAudio()
         dev = pa.get_default_wasapi_loopback()
@@ -112,7 +129,6 @@ first_voice = {l: None for l in LABELS}  # capture time of the first voiced bloc
 last_voice = {l: 0.0 for l in LABELS}
 loudness = {l: (0.0, 0) for l in LABELS}  # (sum, count) of voiced block RMS in the current phrase
 work = {l: queue.Queue() for l in LABELS}  # finished phrases waiting for transcription
-write_lock = threading.Lock()
 wavs = {}
 if args.save_audio:
     adir = out.parent / "audio"
@@ -129,6 +145,8 @@ def take(item):
     label, chunk, ts = item
     if label in wavs:
         wavs[label].add(chunk, ts)
+    if label not in TRANSCRIBE:  # captured only for the WAV
+        return
     bufs[label].append(chunk)
     level = float(np.sqrt(np.mean(chunk ** 2)))
     total, n = loudness[label]
@@ -147,8 +165,22 @@ def flush(label):
     if buf and ts is not None:
         work[label].put((ts, np.concatenate(buf).astype(np.float32)))
 def transcriber(label):
-    while (job := work[label].get()) is not None:
+    done = False
+    while not done and (job := work[label].get()) is not None:
         ts, audio = job
+        # A call costs about the same for 2 s or 25 s of audio (Whisper pads to 30 s), so when
+        # phrases queue up (busy CPU), merge them into one call. The backlog then clears instead of growing.
+        parts = [audio]
+        while sum(map(len, parts)) < MERGE_MAX * RATE:
+            try:
+                nxt = work[label].get_nowait()
+            except queue.Empty:
+                break
+            if nxt is None:
+                done = True
+                break
+            parts.append(nxt[1])
+        audio = np.concatenate(parts)
         try:
             # vad_filter skips non-speech, which otherwise makes Whisper hallucinate slowly.
             segs, _ = model.transcribe(audio, language=args.language, vad_filter=True, without_timestamps=True)
@@ -157,12 +189,8 @@ def transcriber(label):
             print(f"transcribe failed for {label} chunk, skipped: {e!r}")
             continue
         if text:
-            line = f"- **{datetime.fromtimestamp(ts):%H:%M:%S}** [{label}] {text}"
-            with write_lock:
-                with out.open("a", encoding="utf-8") as f:
-                    f.write(line + "\n")
-                print(line)
-threads = [threading.Thread(target=transcriber, args=(l,), daemon=True) for l in LABELS]
+            write_line(ts, label, text)
+threads = [threading.Thread(target=transcriber, args=(l,), daemon=True) for l in TRANSCRIBE]
 for t in threads:
     t.start()
 print(f"Listening (phrases end after {args.pause}s quiet, max {args.chunk}s) -> {out}  |  Ctrl+C to stop")
@@ -178,20 +206,24 @@ try:
                 pass
             # Loopback sends nothing while the speaker is silent, so pauses are measured on wall-clock time.
             now = time.time()
-            for label in LABELS:
+            for label in TRANSCRIBE:
                 age = now - first_voice[label] if first_voice[label] is not None else -1
                 if age >= args.chunk or (age >= MIN_PHRASE and now - last_voice[label] >= args.pause):
                     flush(label)
 except KeyboardInterrupt:
     while not audio_q.empty():  # audio captured but not yet buffered
         take(audio_q.get_nowait())
-    for label in LABELS:
+    for label in TRANSCRIBE:
         flush(label)
         work[label].put(None)  # let each thread finish its queue, then exit
+    if lc_stop:
+        lc_stop()  # writes the sentence still being spoken
     for t in threads:
         t.join()
     print(f"\nSaved: {out}")
 finally:
+    if lc_stop:
+        lc_stop()
     for w in wavs.values():
         w.w.close()
     if loop_stream:
