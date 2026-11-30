@@ -1,6 +1,6 @@
 # Meeting notes team (Supporting Slack, Zoom and Team)
 
-Three Kiro agents that work as a team on each meeting. One records and shows live captions, one picks up the questions asked and the answers given, and one writes the meeting minutes once recording stops. Transcription runs locally with Whisper, so audio never leaves your machine.
+Three Kiro agents that work as a team on each meeting. One records, one picks up the questions asked and the answers given, and one writes the meeting minutes once recording stops. Transcription runs on your machine, so audio never leaves it: Windows Live Captions transcribes the other side of the call, and Whisper transcribes your microphone (see [Live captions](#live-captions-windows-live-captions)).
 
 You get three files per meeting in `notes/`:
 
@@ -16,7 +16,7 @@ The fallback agent (below) follows the same rule: its notes go to `<date>_<time>
 
 | Agent | Job | When it works | Writes |
 |-------|-----|---------------|--------|
-| `meeting-recorder-cn` | Records the microphone and speaker. Shows the caption window | You say `start`, or you click **Record** on a call notice | `notes/<date>_<time>.md` (transcript) |
+| `meeting-recorder-cn` | Records the microphone and speaker. Opens Windows Live Captions | You say `start`, or you click **Record** on a call notice | `notes/<date>_<time>.md` (transcript) |
 | `meeting-qa-cn` | Picks up every question and its answer. Shows the "Live Q&A" window | Continuously while recording (a pass about every 40 seconds), then one final pass when recording stops | `notes/<date>_<time>.qa.md` |
 | `meeting-minutes-cn` | Writes the minutes. Keeps the acronym glossary | After the Q&A final pass | `notes/<date>_<time>.minutes.md` |
 
@@ -46,7 +46,10 @@ Each agent does only its own job. Ask the recorder for minutes and it points you
    ```
    Meeting Notes/
      mic_notes.py        recorder
-     captions.py         caption window
+     livecaptions.py     reads Windows Live Captions for the [Them] side
+     livecaptions_reader.ps1   (used by livecaptions.py)
+     test_livecaptions.py      self-check: python test_livecaptions.py
+     captions.py         old caption window, only on request
      call_watcher.py     call notices and team hand-off
      live_items.py       fallback agent only
      requirements.txt
