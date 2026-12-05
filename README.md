@@ -29,6 +29,28 @@ The agents never call each other. They share files in the `notes/` folder, and `
 
 Each agent does only its own job. Ask the recorder for minutes and it points you to `meeting-minutes-cn`.
 
+### Ask the meeting, and speaker names (`meeting-ask-cn`)
+
+A fourth agent you chat with in Kiro, during a meeting or after it. Nothing runs until you ask. It reads the transcript, `.qa.md` and `.minutes.md` of the current recording (or the file you name) and answers with the time and speaker.
+
+| Say | You get |
+|-----|---------|
+| `recap` | The last 5 minutes in 3 to 6 bullets |
+| `open questions` | Questions not answered yet, with who asked and when |
+| `next question` | 3 questions you could ask next |
+| `follow-up email` | A short draft with summary, decisions and action items; `[date]` where nothing was said |
+| any question | An answer from the meeting. It searches internal docs (read only) only when the meeting does not answer, and links its sources |
+
+**Speaker names.** No speech-to-text here names speakers (Meeting Hub tags lines by hand for the same reason), so you tell the agent. It writes `notes/<t>.speakers.md`, and the Q&A and minutes agents then show names instead of `[Them]`, and the minutes list the attendees.
+- `Them is Ran` for a one-to-one call.
+- `09:02 to 09:10 was Lily`, `从 10:05 开始是王丽` for a group call.
+- `who is in this meeting` reads the attendees of the matching Outlook event, and saves them after you confirm.
+- `guess speakers` proposes names from introductions in the transcript ("I'm Ran"), and saves them after you confirm.
+
+Name speakers before the meeting ends, so the minutes use the names. To redo minutes with names afterwards, ask `meeting-minutes-cn` to "summarize <file>".
+
+The agent can write only the speakers file. It cannot send email or change the calendar.
+
 ### Fallback agent
 
 `meeting-notes-takers-cn` is the earlier single agent that does everything in one chat: recording, captions, a keyword-based "Live items" window (`live_items.py`), and the notes at stop. Use it when the team is not available, for example when `call_watcher.py` is not running or `kiro-cli` is not signed in. A recording it starts is marked `fallback` in `notes/.recording`, so the team leaves that meeting alone and the minutes are not written twice. Its glossary is separate from the team's.
