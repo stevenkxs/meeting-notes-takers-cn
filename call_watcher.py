@@ -118,7 +118,7 @@ def start_recording():
         p = subprocess.Popen([str(PYTHON), "-u", str(TOOL / "mic_notes.py"), "--model", "base", "--out", str(out)],
                              cwd=TOOL, stdout=lo, stderr=le, creationflags=NO_WINDOW)
     REC.write_text(f"{out}\n{p.pid}", encoding="utf-8")
-    # No captions.py window: Windows Live Captions already shows the other side on screen.
+    # No captions.py window by default; Windows Live Captions is the user's own choice (not read by the recorder).
     log(f"recording -> {out} (pid {p.pid})")
     return out, p
 

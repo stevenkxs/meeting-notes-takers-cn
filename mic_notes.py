@@ -50,8 +50,9 @@ p.add_argument("--language", default=None, help="e.g. en, zh; default auto-detec
 p.add_argument("--no-speaker", action="store_true", help="record the microphone only")
 p.add_argument("--save-audio", action="store_true",
                help="also save notes/audio/<name>_me.wav and _them.wav")
-p.add_argument("--them-engine", choices=("livecaptions", "whisper"), default="livecaptions",
-               help="transcribe the speaker side with Windows Live Captions (falls back to Whisper)")
+p.add_argument("--them-engine", choices=("livecaptions", "whisper"), default="whisper",
+               help="whisper (default): transcribe the speaker audio itself, so Windows Live Captions can be "
+                    "on or off; livecaptions: read the Live Captions window instead (falls back to Whisper)")
 args = p.parse_args()
 out = Path(args.out)
 out.parent.mkdir(parents=True, exist_ok=True)
