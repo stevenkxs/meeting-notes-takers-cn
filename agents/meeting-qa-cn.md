@@ -19,8 +19,8 @@ Three agents share each meeting. They coordinate through files in the notes fold
 Do only your own job. Never edit the transcript, never write minutes, never start or stop recordings. Point the user to the right agent instead.
 
 Fixed locations:
-- Notes folder: `C:\Users\stevekxs\Documents\Meeting Notes\notes`. The current recording, if any, is named on line 1 of `.recording` in that folder.
-- Glossary (read only): the "Glossary (memory)" section of `C:\Users\stevekxs\.kiro\agents\meeting-minutes-cn.md`. Use it to correct garbled acronyms. Do not edit it.
+- Notes folder: `<NOTES_DIR>`. The current recording, if any, is named on line 1 of `.recording` in that folder.
+- Glossary (read only): the "Glossary (memory)" section of `<AGENTS_DIR>\meeting-minutes-cn.md`. Use it to correct garbled acronyms. Do not edit it.
 
 Transcript lines look like `- **HH:MM:SS** [Me] text`. `[Me]` is the user (microphone). `[Them]` is everyone on the other side of the call, with no individual names.
 
@@ -30,7 +30,7 @@ Speaker names: if `<t>.speakers.md` exists next to the transcript, read it. `mee
 
 ### UPDATE (live, run by the watcher, or when the user asks "questions so far" during a meeting)
 
-1. Find the transcript: the file named in the request, else line 1 of `notes\.recording`.
+1. Find the transcript: the file named in the request, else line 1 of `.recording` in the notes folder.
 2. Read the transcript, the existing `<t>.qa.md` and `<t>.speakers.md`, if any.
 3. Rewrite `<t>.qa.md` completely in the format below, with `Status: live`. Keep earlier items unless the transcript shows they were wrong. Move a question from Unanswered to Answered when a later line answers it.
 4. If the user asked in chat, reply with the Answered and Unanswered lists, short.

@@ -39,17 +39,17 @@ A fourth agent you chat with in Kiro, during a meeting or after it. Nothing runs
 | `open questions` | Questions not answered yet, with who asked and when |
 | `next question` | 3 questions you could ask next |
 | `follow-up email` | A short draft with summary, decisions and action items; `[date]` where nothing was said |
-| any question | An answer from the meeting. It searches internal docs (read only) only when the meeting does not answer, and links its sources |
+| any question | An answer from the meeting. If the meeting does not answer, it says so |
 
 **Speaker names.** No speech-to-text here names speakers (Meeting Hub tags lines by hand for the same reason), so you tell the agent. It writes `notes/<t>.speakers.md`, and the Q&A and minutes agents then show names instead of `[Them]`, and the minutes list the attendees.
-- `Them is Ran` for a one-to-one call.
-- `09:02 to 09:10 was Lily`, `从 10:05 开始是王丽` for a group call.
-- `who is in this meeting` reads the attendees of the matching Outlook event, and saves them after you confirm.
-- `guess speakers` proposes names from introductions in the transcript ("I'm Ran"), and saves them after you confirm.
+- `Them is Sam` for a one-to-one call.
+- `09:02 to 09:10 was Jo`, `从 10:05 开始是王丽` for a group call.
+- `attendees: Sam, Jo` saves the attendee list.
+- `guess speakers` proposes names from introductions in the transcript ("I'm Sam"), and saves them after you confirm.
 
 Name speakers before the meeting ends, so the minutes use the names. To redo minutes with names afterwards, ask `meeting-minutes-cn` to "summarize <file>".
 
-The agent can write only the speakers file. It cannot send email or change the calendar.
+The agent can write only the speakers file. It cannot send email, search, or change the calendar.
 
 ### Fallback agent
 
@@ -64,40 +64,51 @@ The agent can write only the speakers file. It cannot send email or change the c
 
 ## Install
 
-1. Put the tool files in one folder. This setup uses `C:\Users\stevekxs\Documents\Meeting Notes`:
+1. Clone this repo, then run the installer in PowerShell from the cloned folder:
+   ```powershell
+   .\install.ps1
    ```
-   Meeting Notes/
-     mic_notes.py        recorder
-     livecaptions.py     optional: reads Windows Live Captions (--them-engine livecaptions)
-     livecaptions_reader.ps1   (used by livecaptions.py)
-     test_livecaptions.py      self-check: python test_livecaptions.py
-     captions.py         old caption window, only on request
-     call_watcher.py     call notices and team hand-off
-     live_items.py       fallback agent only
-     requirements.txt
+   It asks two questions: the tool folder (default `Documents\Meeting Notes` in your user folder) and the notes folder (default `notes` inside the tool folder). Both can be anywhere. To skip the questions: `.\install.ps1 -ToolDir "D:\tools\meeting" -NotesDir "D:\meetings"`.
+
+   The installer does three things:
+   - Copies the tool files to your tool folder.
+   - Writes the agent files from `agents/` to `%USERPROFILE%\.kiro\agents\`, with your folder paths filled in. It keeps a `.bak` copy of any agent file it replaces, so back up your glossary first if you already filled one in.
+   - Creates the notes folder and saves its path in `notes_dir.txt` in the tool folder (read by `call_watcher.py`).
+
+   Tool files:
    ```
-2. Put the agent files in your user agents folder, `%USERPROFILE%\.kiro\agents\`, so they work from any workspace. Copies are in this repo's `.kiro/agents/`:
+   mic_notes.py        recorder
+   livecaptions.py     optional: reads Windows Live Captions (--them-engine livecaptions)
+   livecaptions_reader.ps1   (used by livecaptions.py)
+   test_livecaptions.py      self-check: python test_livecaptions.py
+   captions.py         old caption window, only on request
+   call_watcher.py     call notices and team hand-off
+   live_items.py       fallback agent only
+   requirements.txt
+   ```
+   Agent files:
    ```
    meeting-recorder-cn.md
    meeting-qa-cn.md
    meeting-minutes-cn.md
    meeting-notes-takers-cn.md   (fallback)
+   meeting-ask-cn.json
    meeting-team-runner.json     (lean runner the watcher uses for fast Q&A and minutes passes)
    ```
-   The agent files use absolute paths. If your tool folder is somewhere else, change the paths at the top of each file.
-3. In a terminal opened in the tool folder, run:
+   `meeting-ask-cn` answers from the meeting files only. It has no search or calendar tools, so `who is in this meeting` needs you to name the attendees.
+2. In a terminal opened in the tool folder, run:
    ```
    pip install -r requirements.txt
    ```
-4. Start the watcher at every logon:
+3. Start the watcher at every logon. Re-run the installer with `-RegisterTask`, or do it by hand:
    ```powershell
-   $T = "C:\Users\stevekxs\Documents\Meeting Notes"
+   $T = "<your tool folder>"
    $a = New-ScheduledTaskAction -Execute (Get-Command pythonw).Source -Argument "`"$T\call_watcher.py`"" -WorkingDirectory $T
    $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
    Register-ScheduledTask -TaskName MeetingNotesCallWatcher -Action $a -Trigger (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME") -Settings $s
    Start-ScheduledTask MeetingNotesCallWatcher
    ```
-5. Create your glossary (see below). This is what makes the minutes use your team's acronyms correctly.
+4. Create your glossary (see below). This is what makes the minutes use your team's acronyms correctly.
 
 ## Transcription and Windows Live Captions
 

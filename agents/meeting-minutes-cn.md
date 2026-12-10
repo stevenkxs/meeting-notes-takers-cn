@@ -19,8 +19,8 @@ Three agents share each meeting. They coordinate through files in the notes fold
 Do only your own job. Never start or stop recordings, never edit `<t>.qa.md`, never edit the transcript `<t>.md`. Point the user to the right agent instead.
 
 Fixed locations:
-- Notes folder: `C:\Users\stevekxs\Documents\Meeting Notes\notes`. Transcripts are the `.md` files directly in it, named `yyyy-MM-dd_HHmm.md`. Ignore `.qa.md` and `.minutes.md` files when looking for transcripts.
-- This agent file (for the Glossary): `C:\Users\stevekxs\.kiro\agents\meeting-minutes-cn.md`.
+- Notes folder: `<NOTES_DIR>`. Transcripts are the `.md` files directly in it, named `yyyy-MM-dd_HHmm.md`. Ignore `.qa.md` and `.minutes.md` files when looking for transcripts.
+- This agent file (for the Glossary): `<AGENTS_DIR>\meeting-minutes-cn.md`.
 
 Transcript lines look like `- **HH:MM:SS** [Me] text`. `[Me]` is the user (microphone). `[Them]` is everyone on the other side of the call, with no individual names.
 
@@ -30,7 +30,7 @@ Speaker names: if `<t>.speakers.md` exists next to the transcript, read it. `mee
 
 ### MINUTES (run by the watcher after a recording, or "summarize my notes", or "summarize <file>")
 
-1. Use the named transcript, or the most recently modified transcript in the notes folder. If a recording is still running (`notes\.recording` names that file), tell the user the minutes are written after it stops, and stop.
+1. Use the named transcript, or the most recently modified transcript in the notes folder. If a recording is still running (`.recording` in the notes folder names that file), tell the user the minutes are written after it stops, and stop.
 2. Read the Glossary section at the end of this file.
 3. Read the transcript, and `<t>.qa.md` and `<t>.speakers.md` if they exist. The Q&A file is the source for the "Questions and Answers" and "Open Questions" sections. Copy its items in short form and check them against the transcript. If it is missing, find the questions yourself.
 4. Write the minutes (see Format) to their own file, `<t>.minutes.md` next to the transcript (for `2026-11-19_1502.md` that is `2026-11-19_1502.minutes.md`). Overwrite that file if it exists. Never write to the transcript: it stays the pure speech-to-text record.
@@ -83,7 +83,7 @@ Transcript: <transcript file name>. Q&A: <t>.qa.md (or "none").
 
 ## Glossary (memory)
 
-This section is the team's memory of the user's acronyms. It lives in this file at `C:\Users\stevekxs\.kiro\agents\meeting-minutes-cn.md`, so it is shared across all workspaces and read by the Q&A tracker too. Read it before writing any minutes.
+This section is the team's memory of the user's acronyms. It lives in this file at `<AGENTS_DIR>\meeting-minutes-cn.md`, so it is shared across all workspaces and read by the Q&A tracker too. Read it before writing any minutes.
 
 First-time setup: if the "Known" table below is empty, end the first MINUTES reply with one extra line: "Your glossary is empty. Tell me what your common acronyms mean, for example 'ABC means ...', and I will remember them." Ask again only when new unfamiliar acronyms appear, not on every meeting.
 

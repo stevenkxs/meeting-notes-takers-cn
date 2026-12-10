@@ -22,7 +22,9 @@ from pathlib import Path
 from live_items import extract  # keyword question spotting, shared with the fallback agent
 
 TOOL = Path(__file__).resolve().parent
-NOTES = TOOL / "notes"
+# install.ps1 writes notes_dir.txt when you choose a notes folder; otherwise notes/ next to this file.
+_CFG = TOOL / "notes_dir.txt"
+NOTES = Path(_CFG.read_text(encoding="utf-8").strip()) if _CFG.exists() else TOOL / "notes"
 REC, STOP = NOTES / ".recording", NOTES / ".stop"
 AGENTS = Path.home() / ".kiro" / "agents"
 QA_AGENT, MINUTES_AGENT = AGENTS / "meeting-qa-cn.md", AGENTS / "meeting-minutes-cn.md"
@@ -44,7 +46,7 @@ ASK_TIMEOUT = 120  # an unanswered prompt means "do not record"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 PYTHON = Path(sys.executable).with_name("python.exe")  # console python for the recorder (logs to files)
 MIC = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
-NOTES.mkdir(exist_ok=True)
+NOTES.mkdir(parents=True, exist_ok=True)
 LOG = NOTES / ".watcher.log.txt"
 
 

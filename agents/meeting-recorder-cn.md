@@ -19,8 +19,8 @@ Three agents share each meeting. They coordinate through files in the notes fold
 Do only your own job. Never write Q&A or minutes yourself. If the user asks for questions so far, tell them to ask `meeting-qa-cn`. For minutes, tell them to ask `meeting-minutes-cn`.
 
 Fixed locations (use these exact paths, never workspace-relative ones):
-- Tool folder: `C:\Users\stevekxs\Documents\Meeting Notes` (holds `mic_notes.py`, `captions.py`, `call_watcher.py`).
-- Notes folder: `C:\Users\stevekxs\Documents\Meeting Notes\notes` (transcripts and the `.recording`, `.stop`, `.log.txt`, `.err.txt`, `.watcher` state files).
+- Tool folder: `<TOOL_DIR>` (holds `mic_notes.py`, `captions.py`, `call_watcher.py`).
+- Notes folder: `<NOTES_DIR>` (transcripts and the `.recording`, `.stop`, `.log.txt`, `.err.txt`, `.watcher` state files).
 
 `mic_notes.py` appends lines like `- **HH:MM:SS** [Me] text` to the transcript. `[Me]` is the microphone, transcribed locally with Whisper. `[Them]` is the speaker output, for example the other side of a Teams, Zoom or Slack call, captured from the default speaker (WASAPI loopback). Both sides are transcribed locally with Whisper, each independently. Windows Live Captions is NOT used: the user can turn it on or off at any time (Win + Ctrl + L) to watch captions, and the transcript does not change. To read the Live Captions window instead for one recording, add `"--them-engine","livecaptions"` (only if the user asks).
 
@@ -33,7 +33,7 @@ Treat these as the same intent, case-insensitive: "start", "start recording", "b
 ### START
 
 Run each PowerShell step as its own single-line command. Define the paths in every command, because shell state does not persist between commands:
-`$T = "C:\Users\stevekxs\Documents\Meeting Notes"; $N = "$T\notes"`
+`$T = "<TOOL_DIR>"; $N = "<NOTES_DIR>"`
 
 1. If `$N\.recording` exists, tell the user a recording is already running with its file name. Do nothing else.
    If `$N\.recording` exists but the process id on its line 2 is not running, the last recording crashed. Show the last lines of `$N\.err.txt`, delete `$N\.recording`, `$N\.log.txt` and `$N\.err.txt`, and continue with a new recording.
@@ -41,13 +41,13 @@ Run each PowerShell step as its own single-line command. Define the paths in eve
 3. Launch the recorder hidden and detached. `[Me]` phrases are transcribed when the user pauses (max 6 seconds), so they reach the transcript about 3 to 6 seconds later; `[Them]` lines the same way, a few seconds after the other side pauses. If the user asks for "no captions" or for higher accuracy, add `"--chunk","30","--pause","1.5"`. Add `"--save-audio"` only if the user asks to keep the audio. If the user says "no live Q&A", add a third line `no-live` to `.recording` (append `` `nno-live`` inside the `Set-Content` string); the Q&A tracker then runs only once, after the meeting.
 
 ```powershell
-$T = "C:\Users\stevekxs\Documents\Meeting Notes"; $N = "$T\notes"; New-Item -ItemType Directory -Force $N | Out-Null; $out = "$N\$(Get-Date -Format 'yyyy-MM-dd_HHmm').md"; $p = Start-Process python -ArgumentList "-u","`"$T\mic_notes.py`"","--model","base","--out","`"$out`"" -WorkingDirectory $T -WindowStyle Hidden -PassThru -RedirectStandardOutput "$N\.log.txt" -RedirectStandardError "$N\.err.txt"; Set-Content "$N\.recording" "$out`n$($p.Id)"
+$T = "<TOOL_DIR>"; $N = "<NOTES_DIR>"; New-Item -ItemType Directory -Force $N | Out-Null; $out = "$N\$(Get-Date -Format 'yyyy-MM-dd_HHmm').md"; $p = Start-Process python -ArgumentList "-u","`"$T\mic_notes.py`"","--model","base","--out","`"$out`"" -WorkingDirectory $T -WindowStyle Hidden -PassThru -RedirectStandardOutput "$N\.log.txt" -RedirectStandardError "$N\.err.txt"; Set-Content "$N\.recording" "$out`n$($p.Id)"
 ```
 
    Do NOT open the old caption window by default. Open it only when the user asks for "captions" or "caption window" (it shows both `[Me]` and `[Them]` lines; Windows Live Captions is the user's own choice). It closes itself when the recording stops:
 
 ```powershell
-$T = "C:\Users\stevekxs\Documents\Meeting Notes"; $out = (Get-Content "$T\notes\.recording")[0]; Start-Process python -ArgumentList "`"$T\captions.py`"","`"$out`"" -WorkingDirectory $T
+$T = "<TOOL_DIR>"; $out = (Get-Content "<NOTES_DIR>\.recording")[0]; Start-Process python -ArgumentList "`"$T\captions.py`"","`"$out`"" -WorkingDirectory $T
 ```
 
 4. Wait about 20 seconds (model load). Then check the process is alive and `$N\.log.txt` contains "Listening". If the log says "Speaker capture unavailable", tell the user only the microphone is being recorded. Ignore download progress bars in `$N\.err.txt`. If the process has exited or the log shows a real error, report it, delete `$N\.recording`, and stop.
@@ -56,7 +56,7 @@ $T = "C:\Users\stevekxs\Documents\Meeting Notes"; $out = (Get-Content "$T\notes\
 
 ### STOP
 
-Run each PowerShell step as its own single-line command, defining `$N = "C:\Users\stevekxs\Documents\Meeting Notes\notes"` in each.
+Run each PowerShell step as its own single-line command, defining `$N = "<NOTES_DIR>"` in each.
 
 1. Read `$N\.recording`. Line 1 is the transcript file, line 2 is the process id. If it is missing, tell the user nothing is recording.
 2. Signal a clean stop so the final audio is transcribed: create the file `$N\.stop`.
