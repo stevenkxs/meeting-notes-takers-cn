@@ -41,7 +41,8 @@ JOB_TIMEOUT = {"update": 150, "final": 300, "minutes": 300}
 RUNNER = ["--agent", "meeting-team-runner"]
 APPS = {"teams": "Teams", "zoom": "Zoom", "slack": "Slack"}
 POLL_MS = 3000
-END_GRACE = 15  # seconds the mic must stay free before the call counts as ended (hold, mute toggles)
+END_GRACE = 15  # seconds the mic must stay free before the call counts as ended (used before recording starts)
+REC_GRACE = 900  # while recording, only a call gone this long stops it on its own; the Stop button is the normal way
 ASK_TIMEOUT = 120  # an unanswered prompt means "do not record"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 PYTHON = Path(sys.executable).with_name("python.exe")  # console python for the recorder (logs to files)
@@ -335,6 +336,7 @@ class Watcher:
                 subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=NO_WINDOW)
 
         self.out, self.proc, self.state, self.app = Path(out), Proc(), "recording", "The"
+        self.show_rec()
         log(f"took over running recording {Path(out).name} (pid {pid})")
 
     def ask(self, app):
@@ -364,15 +366,38 @@ class Watcher:
         if record and not REC.exists():
             self.out, self.proc = start_recording()
             self.state = "recording"
+            self.show_rec()
         else:
             self.state = "declined"
             log("not recording this call")
+
+    def show_rec(self):
+        """Small always-on-top window while recording; its Stop button is the normal way to end a recording."""
+        w = self.recwin = tk.Toplevel(self.root, bg="#161D26")
+        w.title("Meeting notes")
+        w.attributes("-topmost", True)
+        w.geometry(f"300x110+{w.winfo_screenwidth() - 320}+40")
+        tk.Label(w, text="Recording this call", fg="#FFFFFF", bg="#161D26", font=("Segoe UI", 12)).pack(padx=16, pady=(14, 4), anchor="w")
+        tk.Button(w, text="Stop", width=12, command=self.stop_now).pack(pady=8)
+        w.protocol("WM_DELETE_WINDOW", lambda: None)  # only Stop ends it, so a stray close does not hide the button
+
+    def stop_now(self):
+        if self.state == "recording":
+            log("Stop pressed, stopping")
+            STOP.touch()
+            self.state, self.stop_at = "stopping", time.time()
+
+    def close_rec(self):
+        if getattr(self, "recwin", None):
+            self.recwin.destroy()
+            self.recwin = None
 
     def finish(self):
         """Recorder has exited: clean the state files (as the recorder agent's STOP does).
         Deleting .recording hands the meeting to the Q&A tracker and minutes writer."""
         for f in (REC, STOP, NOTES / ".log.txt", NOTES / ".err.txt"):
             f.unlink(missing_ok=True)
+        self.close_rec()
         self.state, self.out, self.proc = "idle", None, None
 
     def tick(self):
@@ -405,12 +430,20 @@ class Watcher:
         elif self.state == "recording":
             if self.proc.poll() is not None:  # stopped by the agent ("stop") or crashed
                 log(f"recorder exited on its own (code {self.proc.returncode})")
+                for n in (".err.txt", ".log.txt"):  # finish() deletes these, so keep the crash reason in the log
+                    try:
+                        tail = (NOTES / n).read_text(encoding="utf-8", errors="replace").strip()[-600:]
+                    except OSError:
+                        tail = ""
+                    if tail and n == ".err.txt":
+                        log(f"recorder stderr: {tail!r}")
+                self.close_rec()
                 if not REC.exists():  # the recorder agent's STOP already cleaned up
                     self.state, self.out, self.proc = "declined" if app else "idle", None, None
                 else:
                     self.finish()
-            elif call_over:
-                log(f"{self.app} call ended, stopping")
+            elif not app and now - self.free_since >= REC_GRACE:
+                log(f"{self.app} call gone for {REC_GRACE} s, stopping")
                 STOP.touch()
                 self.state, self.stop_at = "stopping", now
         elif self.state == "stopping":
