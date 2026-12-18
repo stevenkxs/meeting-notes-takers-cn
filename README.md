@@ -78,6 +78,8 @@ The agent can write only the speakers file. It cannot send email, search, or cha
    Tool files:
    ```
    mic_notes.py        recorder
+   asr_utils.py        helpers for the recorder: text cleanup, quiet-point cuts, glossary hotwords
+   test_asr_utils.py   self-check: python test_asr_utils.py
    livecaptions.py     optional: reads Windows Live Captions (--them-engine livecaptions)
    livecaptions_reader.ps1   (used by livecaptions.py)
    test_livecaptions.py      self-check: python test_livecaptions.py
@@ -116,6 +118,10 @@ Both sides are transcribed on your PC by Whisper, each from its own audio: `[Me]
 
 - `[Me]` and `[Them]` lines reach the transcript a few seconds after each side pauses (max 6 seconds of speech per phrase).
 - `start language zh` sets Whisper's language for both sides. Without it, Whisper detects the language itself.
+- **Glossary hotwords.** At start, the recorder reads the acronyms in the `Known` table of `meeting-minutes-cn.md` and gives them to Whisper as hotwords (printed as `Hotwords: ...` in `notes/.log.txt`). A new acronym applies from the next recording.
+- **Cuts at a quiet point.** When a phrase reaches `--chunk` seconds with no pause, it is cut at the quietest tenth of a second in the last 1.5 seconds, not mid-word. The rest starts the next phrase.
+- **Text cleanup.** Broken characters are dropped, and a Chinese number before a Latin letter becomes digits (`零零七A` becomes `007A`, `三十B` becomes `30B`). Ambiguous forms such as `一百二A` are left alone.
+- **Lag log.** Each line is followed in `notes/.log.txt` by `[latency] <Me|Them> wait=… asr=… audio=…`: seconds the phrase waited in the queue, seconds Whisper took, and seconds of audio. A growing `wait` means the CPU is falling behind.
 - If you use Live Captions to watch, leave its **Include microphone audio** off if you only want the other side on screen. It has no effect on the transcript either way.
 - To read the Live Captions window instead of transcribing the speaker audio (the setup before 2026-12-06), run `python mic_notes.py --them-engine livecaptions`. The recorder then opens Live Captions itself and depends on it staying open.
 
@@ -194,6 +200,7 @@ Stop it with Ctrl+C, or by creating `notes/.stop`.
 - **Lines are tagged.** `[Me]` is your microphone. `[Them]` is the speaker output, such as the other side of a call. It does not identify individual speakers.
 - **Captions.** Both `[Me]` and `[Them]` lines reach the transcript about 3 to 6 seconds after that side pauses. Windows Live Captions, if you turn it on, only shows captions on screen. When the CPU is busy, Whisper merges waiting phrases into one call, so it catches up instead of falling further behind.
 - **Live Q&A has two speeds.** New questions show within about 5 seconds under "Possible questions (spotted just now, not checked yet)". These come from keyword spotting (English and Mandarin, from `live_items.py`), so expect some misses and some chatter. The agent's pass then checks them, drops false ones, and adds the answers. Run `python test_live_qa.py` to check the window logic. Each Q&A pass runs a Kiro agent and takes about 35 to 50 seconds, so a question shows up about 40 to 90 seconds after it is asked. The watcher runs these passes with `meeting-team-runner` (no MCP servers, file tools only), which skips loading your MCP servers. If that fails, it falls back to the default `kiro-cli` setup on its own. A run that has not finished after 2.5 minutes (5 for the final pass and minutes) is stopped, so one stuck run cannot block the rest.
+- **The Live Q&A window keeps your place.** It follows new text while you are at the bottom. If you scroll up to read, it stays on the same line when an update arrives, and a selection survives updates that change nothing.
 - **Accuracy varies.** Mixed languages and technical terms are the weakest area. Use `language zh` (or another code) for better results. The `small` model is more accurate but takes about 5 seconds per phrase on a typical laptop CPU, too slow for live captions. A glossary helps with acronyms.
 - **Screen sharing.** The caption, Live Q&A and notice windows are visible if you share your whole screen.
 - **Agent permissions.** The watcher runs the Q&A and minutes agents with file read and write access only, no shell commands. Their file writes are not limited to the `notes/` folder.

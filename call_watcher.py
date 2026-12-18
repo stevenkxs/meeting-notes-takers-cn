@@ -175,6 +175,23 @@ def live_qa_text(transcript: str, qa: str) -> str:
     return body
 
 
+def replace_text(box, body: str):
+    """Replace a Text widget's content without yanking the reader. Follows the newest text while the
+    view is at the bottom; otherwise keeps the same top line, so scrolling up to read stays put.
+    Does nothing when the text is unchanged, so a selection survives. (Follow-scroll idea from
+    VUILabsAI/Luna-Translator.)"""
+    if box.get("1.0", "end-1c") == body:
+        return
+    at_bottom = box.yview()[1] >= 0.999
+    top = box.index("@0,0")
+    box.delete("1.0", "end")
+    box.insert("1.0", body)
+    if at_bottom:
+        box.see("end")
+    else:
+        box.yview(top)
+
+
 class Team:
     """Hands each recording from the recorder to the Q&A tracker, then to the minutes writer.
     Runs one agent at a time. Driven by the watcher's poll loop."""
@@ -278,8 +295,7 @@ class Team:
         self.win_t, self.win_mtime, self.win_size = t, mtime, size
         qa_text = qa.read_text(encoding="utf-8") if qa.exists() else ""
         body = live_qa_text(t.read_text(encoding="utf-8") if t.exists() else "", qa_text)
-        self.box.delete("1.0", "end")
-        self.box.insert("1.0", body)
+        replace_text(self.box, body)
 
     def close_window(self):
         if self.win:

@@ -27,3 +27,15 @@ assert got == ["对。", "好的，我来跟进。", "对。"], got
 feed("对。好的，我来跟进。对。下", 1)  # same text next poll: nothing new
 assert len(got) == 3, got
 print("ok")
+# Abbreviations, initials and decimals are not sentence ends; real ones still are.
+from livecaptions import split_sentences
+sp = lambda t: [p.strip() for p in split_sentences(t) if p.strip()]
+assert sp("Please ask Dr. Wang about it. Thanks") == ["Please ask Dr. Wang about it.", "Thanks"]
+assert sp("We meet at 9 a.m. tomorrow. Ok") == ["We meet at 9 a.m. tomorrow.", "Ok"]
+assert sp("U.S. sales grew. Next") == ["U.S. sales grew.", "Next"]
+assert sp("Use tools, e.g. Excel. Fine") == ["Use tools, e.g. Excel.", "Fine"]
+assert sp("It ended. we left") == ["It ended. we left"]  # lower case next: same sentence
+assert sp("Value 7.8K. Next one") == ["Value 7.8K.", "Next one"]
+assert sp("Done.\nNext line") == ["Done.", "Next line"]
+assert sp("好的。Next. Then") == ["好的。", "Next.", "Then"]
+print("split ok")

@@ -15,6 +15,24 @@ from pathlib import Path
 
 # Sentence ends: Chinese/English end punctuation, a period followed by a space (not "7.8K"), or a line break.
 SPLIT = re.compile(r"(?<=[。！？!?])|(?<=\.)\s+|\n+")
+# A period before a space is not a sentence end after a title ("Dr. Wang"), a dotted abbreviation
+# ("9 a.m. tomorrow", "e.g. this", "U.S. sales"), or when the next word starts in lower case.
+# Idea from VUILabsAI/Luna-Translator's transcript segmentation.
+ABBREV = re.compile(r"(?:\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|No|Inc|Ltd|St)|(?:\b[A-Za-z]\.){1,}[A-Za-z])\.$", re.I)
+
+
+def split_sentences(text):
+    """Split caption text into sentence pieces (not stripped; empty ones possible)."""
+    out, start = [], 0
+    for m in SPLIT.finditer(text):
+        if text[m.start() - 1:m.start()] == "." and "\n" not in m.group():
+            nxt = text[m.end():m.end() + 1]
+            if ABBREV.search(text[:m.start()]) or nxt.islower():
+                continue
+        out.append(text[start:m.start()])
+        start = m.end()
+    out.append(text[start:])
+    return out
 
 
 def norm(s):
@@ -64,7 +82,7 @@ class Segmenter:
 
     def feed(self, text, now):
         out = []
-        pieces = [p.strip() for p in SPLIT.split(text or "") if p and norm(p)]
+        pieces = [p.strip() for p in split_sentences(text or "") if p and norm(p)]
         if not pieces:
             return out
         keys = [norm(p) for p in pieces]

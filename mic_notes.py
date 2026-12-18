@@ -24,6 +24,7 @@ import pyaudiowpatch as pyaudio
 import sounddevice as sd
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # harmless Windows cache warning
 from faster_whisper import WhisperModel
+from asr_utils import clean_text, glossary_hotwords, quiet_cut
 RATE = 16000  # Whisper expects 16 kHz mono
 BLOCK = RATE // 10  # 100 ms capture blocks
 LABELS = ("Me", "Them")
@@ -63,6 +64,10 @@ if not out.exists():
 print(f"Loading Whisper '{args.model}'...")
 # int8 on CPU; num_workers=2 lets the Me and Them threads transcribe in parallel.
 model = WhisperModel(args.model, device="cpu", compute_type="int8", num_workers=2)
+# Team acronyms (Known table of the minutes agent) bias Whisper toward the right spelling.
+HOTWORDS = glossary_hotwords(Path.home() / ".kiro" / "agents" / "meeting-minutes-cn.md") or None
+if HOTWORDS:
+    print(f"Hotwords: {HOTWORDS}")
 audio_q: queue.Queue = queue.Queue()  # items: (label, mono float32 @ RATE, capture time)
 def to_16k_mono(x: np.ndarray, rate: int) -> np.ndarray:
     """x: (frames, channels) float32 -> mono float32 at 16 kHz."""
@@ -158,17 +163,23 @@ def take(item):
             first_voice[label] = ts
     elif first_voice[label] is None:
         del bufs[label][:-3]  # no speech yet: keep only ~0.3 s of lead-in
-def flush(label):
-    """Hand the buffered phrase to that source's transcription thread."""
-    buf, bufs[label] = bufs[label], []
-    ts, first_voice[label] = first_voice[label], None
+def flush(label, split=False):
+    """Hand the buffered phrase to that source's transcription thread.
+    split=True (phrase hit --chunk without a pause): cut at the quietest recent block, not mid-word,
+    and keep the rest as the start of the next phrase."""
+    buf = bufs[label]
+    ts, now = first_voice[label], time.time()
+    cut = quiet_cut(buf) if split else len(buf)
+    buf, bufs[label] = buf[:cut], buf[cut:]
     loudness[label] = (0.0, 0)
+    # the rest (if any) is already speech; date it by its length
+    first_voice[label] = now - sum(map(len, bufs[label])) / RATE if bufs[label] else None
     if buf and ts is not None:
-        work[label].put((ts, np.concatenate(buf).astype(np.float32)))
+        work[label].put((ts, np.concatenate(buf).astype(np.float32), now))
 def transcriber(label):
     done = False
     while not done and (job := work[label].get()) is not None:
-        ts, audio = job
+        ts, audio, ended = job
         # A call costs about the same for 2 s or 25 s of audio (Whisper pads to 30 s), so when
         # phrases queue up (busy CPU), merge them into one call. The backlog then clears instead of growing.
         parts = [audio]
@@ -182,15 +193,20 @@ def transcriber(label):
                 break
             parts.append(nxt[1])
         audio = np.concatenate(parts)
+        started = time.time()
         try:
             # vad_filter skips non-speech, which otherwise makes Whisper hallucinate slowly.
-            segs, _ = model.transcribe(audio, language=args.language, vad_filter=True, without_timestamps=True)
-            text = "".join(s.text for s in segs).strip()
+            segs, _ = model.transcribe(audio, language=args.language, vad_filter=True,
+                                       without_timestamps=True, hotwords=HOTWORDS)
+            text = clean_text("".join(s.text for s in segs).strip())
         except Exception as e:  # incl. MemoryError: drop this phrase, keep recording
             print(f"transcribe failed for {label} chunk, skipped: {e!r}")
             continue
         if text:
             write_line(ts, label, text)
+            # Lag from the end of speech to the line being written, split into waiting and Whisper time.
+            print(f"[latency] {label} wait={started - ended:.1f}s asr={time.time() - started:.1f}s "
+                  f"audio={len(audio) / RATE:.1f}s")
 threads = [threading.Thread(target=transcriber, args=(l,), daemon=True) for l in TRANSCRIBE]
 for t in threads:
     t.start()
@@ -209,8 +225,9 @@ try:
             now = time.time()
             for label in TRANSCRIBE:
                 age = now - first_voice[label] if first_voice[label] is not None else -1
-                if age >= args.chunk or (age >= MIN_PHRASE and now - last_voice[label] >= args.pause):
-                    flush(label)
+                paused = age >= MIN_PHRASE and now - last_voice[label] >= args.pause
+                if paused or age >= args.chunk:
+                    flush(label, split=not paused)
 except KeyboardInterrupt:
     while not audio_q.empty():  # audio captured but not yet buffered
         take(audio_q.get_nowait())
