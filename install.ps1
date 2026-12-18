@@ -7,6 +7,7 @@ fills in <TOOL_DIR>, <NOTES_DIR> and <AGENTS_DIR> with your paths and writes the
 param(
     [string]$ToolDir,
     [string]$NotesDir,
+    [string]$KbDir,
     [string]$AgentsDir = (Join-Path $env:USERPROFILE ".kiro\agents"),
     [switch]$RegisterTask
 )
@@ -23,12 +24,18 @@ if (-not $NotesDir) {
     $answer = Read-Host "Notes folder (transcripts, Q&A and minutes) [$default]"
     $NotesDir = if ($answer) { $answer } else { $default }
 }
+if (-not $KbDir) {
+    $default = Join-Path $ToolDir "knowledge"
+    $answer = Read-Host "Knowledge base folder for meeting-answer-cn, for example an Obsidian vault [$default]"
+    $KbDir = if ($answer) { $answer } else { $default }
+}
+$KbDir = [IO.Path]::GetFullPath($KbDir).TrimEnd('\')
 $ToolDir = [IO.Path]::GetFullPath($ToolDir).TrimEnd('\')
 $NotesDir = [IO.Path]::GetFullPath($NotesDir).TrimEnd('\')
 $AgentsDir = [IO.Path]::GetFullPath($AgentsDir).TrimEnd('\')
 
 # 1. Tool files (skipped when you run the script from the chosen folder already).
-New-Item -ItemType Directory -Force $ToolDir, $NotesDir, $AgentsDir | Out-Null
+New-Item -ItemType Directory -Force $ToolDir, $NotesDir, $AgentsDir, $KbDir | Out-Null
 if ($ToolDir -ne $src.TrimEnd('\')) {
     Get-ChildItem $src -File | Where-Object { $_.Extension -in ".py", ".ps1", ".txt", ".md" -and $_.Name -ne "notes_dir.txt" } |
         ForEach-Object { Copy-Item $_.FullName $ToolDir -Force }
@@ -37,9 +44,9 @@ if ($ToolDir -ne $src.TrimEnd('\')) {
 # 2. Agent files: fill in the placeholders. JSON needs doubled backslashes.
 foreach ($f in Get-ChildItem (Join-Path $src "agents") -File) {
     $text = [IO.File]::ReadAllText($f.FullName)
-    $tool, $agents, $notes = $ToolDir, $AgentsDir, $NotesDir
-    if ($f.Extension -eq ".json") { $tool, $agents, $notes = $tool.Replace('\', '\\'), $agents.Replace('\', '\\'), $notes.Replace('\', '\\') }
-    $text = $text.Replace("<TOOL_DIR>", $tool).Replace("<AGENTS_DIR>", $agents).Replace("<NOTES_DIR>", $notes)
+    $tool, $agents, $notes, $kb = $ToolDir, $AgentsDir, $NotesDir, $KbDir
+    if ($f.Extension -eq ".json") { $tool, $agents, $notes, $kb = $tool.Replace('\', '\\'), $agents.Replace('\', '\\'), $notes.Replace('\', '\\'), $kb.Replace('\', '\\') }
+    $text = $text.Replace("<TOOL_DIR>", $tool).Replace("<AGENTS_DIR>", $agents).Replace("<NOTES_DIR>", $notes).Replace("<KB_DIR>", $kb)
     $dest = Join-Path $AgentsDir $f.Name
     # Keep your own glossary: back up an existing file before replacing it.
     if (Test-Path $dest) { Copy-Item $dest "$dest.bak" -Force; Write-Host "Backed up $($f.Name) to $($f.Name).bak" }
@@ -50,6 +57,7 @@ foreach ($f in Get-ChildItem (Join-Path $src "agents") -File) {
 Write-Host "Tool folder:   $ToolDir"
 Write-Host "Notes folder:  $NotesDir"
 Write-Host "Agents folder: $AgentsDir"
+Write-Host "Knowledge base: $KbDir  (meeting-answer-cn reads it; put your notes there or point -KbDir at your vault)"
 
 # 3. Optional: start the call watcher at every logon.
 if ($RegisterTask) {

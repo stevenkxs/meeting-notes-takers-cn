@@ -28,17 +28,22 @@ NOTES = Path(_CFG.read_text(encoding="utf-8").strip()) if _CFG.exists() else TOO
 REC, STOP = NOTES / ".recording", NOTES / ".stop"
 AGENTS = Path.home() / ".kiro" / "agents"
 QA_AGENT, MINUTES_AGENT = AGENTS / "meeting-qa-cn.md", AGENTS / "meeting-minutes-cn.md"
+ANSWER_AGENT = AGENTS / "meeting-answer-cn.md"  # answers every question in the Q&A from the knowledge base
 # Live passes run back to back: the next starts as soon as one finishes and the transcript has new
 # lines. A pass takes about 30 to 60 s with the lean runner below.
 # ponytail: one agent runs at a time, so a final pass can wait for a live pass to end.
 QA_EVERY = 0  # minimum seconds between the starts of live Q&A passes
 QA_FIRST = 20  # first live pass this long after recording starts
 # A kiro-cli run that has not exited by then is killed, so one hung run cannot block the team.
-JOB_TIMEOUT = {"update": 150, "final": 300, "minutes": 300}
+JOB_TIMEOUT = {"update": 150, "final": 300, "minutes": 300, "answers": 240, "answers_final": 420, "search": 300}
 # Lean runner: an agent with no MCP servers and file tools only, so kiro-cli skips loading the
 # user's MCP servers. (kiro-cli 3.0 removed the faster v1 engine.) If a run on it fails, the
 # watcher falls back to the default kiro-cli setup and logs it.
 RUNNER = ["--agent", "meeting-team-runner"]
+# The SEARCH task (internal search for questions the knowledge base could not answer) needs MCP tools,
+# so it has its own runner. No fallback: if it fails, the entry simply stays "Not found".
+SEARCH_RUNNER = ["--agent", "meeting-search-runner"]
+SEARCH_TRUST = "fs_read,fs_write,read,write,@builder-mcp/InternalSearch,@builder-mcp/ReadInternalWebsites"
 APPS = {"teams": "Teams", "zoom": "Zoom", "slack": "Slack"}
 POLL_MS = 3000
 END_GRACE = 15  # seconds the mic must stay free before the call counts as ended (used before recording starts)
@@ -131,9 +136,11 @@ def has_speech(t: Path):
     return t.exists() and "\n- **" in t.read_text(encoding="utf-8")
 
 
-def run_agent(agent: Path, task: str, t: Path):
+def run_agent(agent: Path, task: str, t: Path, runner=None, trust="fs_read,fs_write,read,write"):
     """Run one team agent headless. `kiro-cli --agent` cannot load these .md agents, so the
-    prompt points it at the agent file instead."""
+    prompt points it at the agent file instead. `runner` overrides the lean default (the SEARCH
+    task needs one that has InternalSearch)."""
+    runner = RUNNER if runner is None else runner
     prompt = (f"You are the agent defined in {agent}. Read that file first and follow it exactly. "
               f"Do its {task} task for the transcript file {t}. "
               f"Nobody is watching this session: do not ask questions.")
@@ -141,10 +148,10 @@ def run_agent(agent: Path, task: str, t: Path):
     with (NOTES / ".team.log.txt").open("a", encoding="utf-8") as f:
         f.write(f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} {agent.stem} {task} {t.name}\n")
         f.flush()
-        p = subprocess.Popen(["kiro-cli", "chat", "--no-interactive", *RUNNER,
-                              "--trust-tools=fs_read,fs_write,read,write", prompt],
+        p = subprocess.Popen(["kiro-cli", "chat", "--no-interactive", *runner,
+                              f"--trust-tools={trust}", prompt],
                              cwd=NOTES, stdout=f, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
-    log(f"{agent.stem} {task} -> {t.name} ({' '.join(RUNNER) or 'default kiro-cli setup'})")
+    log(f"{agent.stem} {task} -> {t.name} ({' '.join(runner) or 'default kiro-cli setup'})")
     return p, time.time()
 
 
@@ -173,6 +180,63 @@ def live_qa_text(transcript: str, qa: str) -> str:
     if pending:
         body += "\n## Possible questions (spotted just now, not checked yet)\n" + "\n".join(f"? {q}" for q in pending) + "\n"
     return body
+
+
+_QA_Q = re.compile(r"^- \*\*(\d\d:\d\d:\d\d)\b[^*]*\*\*", re.M)
+_ANS_Q = re.compile(r"^### \d+\..*\((\d\d:\d\d:\d\d)\b", re.M)
+
+
+def _sections(text: str, line_re, kind_of):
+    """{(time, answered)} for every question line, by the "## ..." section it sits under."""
+    keys, answered = set(), None
+    for ln in text.splitlines():
+        if ln.startswith("## "):
+            answered = kind_of(ln)
+        elif answered is not None:
+            m = line_re.match(ln)
+            if m:
+                keys.add((m.group(1), answered))
+    return keys
+
+
+def pending_answers(qa: str, answers: str) -> frozenset:
+    """Questions in <t>.qa.md that <t>.answers.md has no entry for yet, as (time, answered) keys.
+    A question that moved from Unanswered to Answered counts as new, so its entry gets refreshed."""
+    def kind(h):  # "## Answered", "## Unanswered in the meeting"; other headings (Added by you) are not questions
+        return False if "Unanswered" in h else (True if "Answered" in h else None)
+    return frozenset(_sections(qa, _QA_Q, kind) - _sections(answers, _ANS_Q, kind))
+
+
+def pending_search(answers: str) -> frozenset:
+    """Times of entries the knowledge base could not settle ("Not found" or "Partly answered") that
+    internal search has not tried yet (no "**Internal search:**" line)."""
+    keys = set()
+    for block in re.split(r"(?m)^(?=### )", answers):
+        head = _ANS_Q.match(block)
+        status = re.search(r"\*\*Status:\*\*\s*(.+)", block)
+        if head and status and status.group(1).strip().startswith(("Not found", "Partly answered")) \
+                and "**Internal search:**" not in block:
+            keys.add(head.group(1))
+    return frozenset(keys)
+
+
+def answers_view(answers: str, waiting: int = 0, searching: int = 0) -> str:
+    """Live Answers window text: each question with its answer, markdown marks removed."""
+    out = [f"Working on {waiting} new question(s)...\n"] if waiting else []
+    if searching:
+        out.append(f"Searching internal sources for {searching} question(s)...\n")
+    for ln in answers.splitlines():
+        if ln.startswith("# ") or not ln.strip():
+            continue
+        if ln.startswith("## "):
+            out.append(f"\n== {ln[3:].strip()} ==")
+        elif ln.startswith("### "):
+            out.append("\nQ " + ln[4:].strip())
+        else:
+            out.append(ln)
+    text = "\n".join(out).replace("**", "")
+    text = re.sub(r"\[\[([^\]|]+)(?:\|[^\]]*)?\]\]", r"\1", text)  # Obsidian link -> its target
+    return re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text).strip() + "\n"
 
 
 def replace_text(box, body: str):
@@ -208,6 +272,15 @@ class Team:
         self.win = self.box = None
         self.win_t, self.win_mtime = None, None
         self.qa_dismissed = None  # meeting whose Live Q&A window the user closed
+        # Live Answers: a separate window and its own agent passes, run right after a Q&A pass.
+        self.want_answers = False  # a Q&A pass just finished, so new questions may be waiting
+        self.ans_tried = None  # questions the last answers pass was started for; never repeat the same set
+        self.answer_final = []  # meetings waiting for the answers pass that follows the minutes
+        self.awin = self.abox = None
+        self.ans_t = self.ans_dismissed = None  # meeting shown in, or closed from, the Live Answers window
+        self.ans_state = None
+        self.search_t = None  # meeting whose answers pass just finished; check it for questions to search
+        self.search_tried = {}  # meeting -> questions internal search was last started for
 
     def step(self):
         now = time.time()
@@ -243,9 +316,10 @@ class Team:
             self.job = self.job_kind = None
             if not timed_out:
                 log(f"team: {kind} for {t.name} finished (code {code})")
-            if code != 0 and not timed_out and runner_failed():  # retry the same task on the fallback setup
+            if code != 0 and not timed_out and kind != "search" and runner_failed():  # retry the same task on the fallback setup
                 agent, task = {"update": (QA_AGENT, "UPDATE"), "final": (QA_AGENT, "FINAL"),
-                               "minutes": (MINUTES_AGENT, "MINUTES")}[kind]
+                               "minutes": (MINUTES_AGENT, "MINUTES"), "answers": (ANSWER_AGENT, "LIVE"),
+                               "answers_final": (ANSWER_AGENT, "FINAL")}[kind]
                 self.job_kind, self.job_t = kind, t
                 self.job, self.job_started = run_agent(agent, task, t)
             elif kind == "final":
@@ -253,6 +327,12 @@ class Team:
                 self.job, self.job_started = run_agent(MINUTES_AGENT, "MINUTES", t)
             elif kind == "minutes":
                 self.notify(t)
+                if ANSWER_AGENT.exists() and t.with_suffix(".qa.md").exists():
+                    self.answer_final.append(t)  # after the notice, so the minutes are never delayed
+            elif kind == "update":
+                self.want_answers = True
+            elif kind in ("answers", "answers_final"):
+                self.search_t = t
         if self.job is None:
             if self.done:
                 t = self.done.pop(0)
@@ -262,6 +342,26 @@ class Team:
                 else:
                     log(f"team: no speech in {t.name}, no Q&A or minutes")
                     self.close_window()
+            elif self.answer_final:
+                t = self.answer_final.pop(0)
+                if self.pending(t):
+                    self.job_kind, self.job_t = "answers_final", t
+                    self.job, self.job_started = run_agent(ANSWER_AGENT, "FINAL", t)
+            elif self.search_t:
+                t, self.search_t = self.search_t, None
+                ans = t.with_suffix(".answers.md")
+                pend = pending_search(ans.read_text(encoding="utf-8")) if ans.exists() else frozenset()
+                if pend and pend != self.search_tried.get(t):  # same set as last time: it could not settle them, do not loop
+                    self.search_tried[t] = pend
+                    self.job_kind, self.job_t = "search", t
+                    self.job, self.job_started = run_agent(ANSWER_AGENT, "SEARCH", t, SEARCH_RUNNER, SEARCH_TRUST)
+            elif self.live and not self.no_live and self.want_answers and ANSWER_AGENT.exists():
+                self.want_answers = False
+                pend = self.pending(self.live)
+                if pend and pend != self.ans_tried:  # an unchanged set means the agent could not add them; do not loop
+                    self.ans_tried = pend
+                    self.job_kind, self.job_t = "answers", self.live
+                    self.job, self.job_started = run_agent(ANSWER_AGENT, "LIVE", self.live)
             elif self.live and not self.no_live and now - self.last_qa >= QA_EVERY:
                 size = self.live.stat().st_size if self.live.exists() else 0
                 self.last_qa = now
@@ -270,6 +370,51 @@ class Team:
                     self.job_kind, self.job_t = "update", self.live
                     self.job, self.job_started = run_agent(QA_AGENT, "UPDATE", self.live)
         self.show_qa()
+        self.show_answers()
+
+    def pending(self, t: Path) -> frozenset:
+        qa, ans = t.with_suffix(".qa.md"), t.with_suffix(".answers.md")
+        read = lambda p: p.read_text(encoding="utf-8") if p.exists() else ""
+        return pending_answers(read(qa), read(ans))
+
+    # --- Live Answers window (separate from Live Q&A) ----------------------------------------
+    def show_answers(self):
+        """Show <t>.answers.md: each question with its answer, for the meeting being recorded, or
+        for the final answers pass. It stays open after that until the user closes it."""
+        if not ANSWER_AGENT.exists():
+            return
+        t = self.live if (self.live and not self.no_live) else (self.job_t if self.job_kind == "answers_final" else self.ans_t)
+        if t is None or t == self.ans_dismissed:
+            return
+        ans = t.with_suffix(".answers.md")
+        if self.awin is None:
+            if not ans.exists() and not (self.job_kind == "answers" and self.job_t == t):
+                return  # nothing to show yet; opens when the first answers pass starts or finishes
+            w = self.awin = tk.Toplevel(self.root, bg=DARK)
+            w.title("Live Answers")
+            w.attributes("-topmost", True)
+            w.attributes("-alpha", 0.92)
+            w.geometry(f"460x420+{max(0, w.winfo_screenwidth() - 960)}+230")  # left of the Live Q&A window
+            self.abox = tk.Text(w, fg=TEXT, bg=DARK, font=("Segoe UI", 11), wrap="word", relief="flat", padx=12, pady=10)
+            self.abox.pack(fill="both", expand=True)
+            w.protocol("WM_DELETE_WINDOW", lambda t=t: (setattr(self, "ans_dismissed", t), self.close_answers()))
+            self.ans_state = None
+        self.ans_t = t
+        waiting = len(self.pending(t)) if (t == self.live or self.job_kind in ("answers", "answers_final")) else 0
+        body = ans.read_text(encoding="utf-8") if ans.exists() else ""
+        searching = len(pending_search(body)) if (self.job_kind == "search" and self.job_t == t) else 0
+        state = (t, ans.stat().st_mtime if ans.exists() else None, waiting, searching)
+        if state == self.ans_state:
+            return
+        self.ans_state = state
+        text = answers_view(body, waiting, searching)
+        replace_text(self.abox, text if ans.exists() else
+                     (f"Working on {waiting} question(s)...\n" if waiting else "Answers appear here after the first Q&A pass.\n"))
+
+    def close_answers(self):
+        if self.awin:
+            self.awin.destroy()
+        self.awin = self.abox = None
 
     # --- Live Q&A window -------------------------------------------------------------------
     def show_qa(self):

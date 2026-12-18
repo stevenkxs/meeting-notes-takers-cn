@@ -1,4 +1,4 @@
-﻿"""Self-check for the Live Q&A window text in call_watcher.py. Run: python test_live_qa.py"""
+"""Self-check for the Live Q&A window text in call_watcher.py. Run: python test_live_qa.py"""
 from call_watcher import live_qa_text
 
 transcript = """# Meeting notes
@@ -55,3 +55,67 @@ replace_text(box, lines(50))  # unchanged text: selection survives
 assert box.tag_ranges("sel")
 root.destroy()
 print("scroll ok")
+
+# Live Answers: which questions still need an answer, and how the answers read in the window.
+from call_watcher import pending_answers, answers_view
+qa2 = """# Questions and answers: m.md
+Status: live. Covers transcript up to 00:01:00.
+
+## Answered
+- **00:00:02 [Them]** When is the launch date?
+  - **Answer (00:00:08 [Me]):** December 3rd.
+
+## Unanswered
+- **00:00:40 [Them]** Who owns the vendor review?
+- **00:00:50 [Me]** What does ABC stand for?
+"""
+ans2 = """# Answers: m.md
+Status: live. Based on Q&A covering transcript up to 00:00:45. Written 10:00.
+
+## Unanswered in the meeting
+### 1. Who owns the vendor review? (00:00:40 [Them])
+**Status:** Not found
+**Answer:** Not found in the knowledge base.
+**Source:** none
+
+## Answered in the meeting
+None
+"""
+assert pending_answers(qa2, "") == {("00:00:02", True), ("00:00:40", False), ("00:00:50", False)}
+assert pending_answers(qa2, ans2) == {("00:00:02", True), ("00:00:50", False)}  # the answered one needs its check
+assert pending_answers("## Answered\nNone\n", ans2) == frozenset()
+# A question that moved from Unanswered to Answered counts as new until its entry moves.
+moved = qa2.replace("## Unanswered\n- **00:00:40 [Them]** Who owns the vendor review?\n", "## Unanswered\n").replace(
+    "  - **Answer (00:00:08 [Me]):** December 3rd.\n", "  - **Answer (00:00:08 [Me]):** December 3rd.\n- **00:00:40 [Them]** Who owns the vendor review?\n")
+assert ("00:00:40", True) in pending_answers(moved, ans2)
+view = answers_view("## Unanswered in the meeting\n### 1. ABC? (00:00:50 [Me])\n**Status:** Answered from knowledge base\n"
+                    "**Source:** [[Systems and Owners#ABC]] and [doc](http://x/y)\n", waiting=2)
+assert "**" not in view and "[[" not in view and "](" not in view, view
+assert view.startswith("Working on 2") and "Q 1. ABC?" in view and "Systems and Owners#ABC and doc" in view, view
+print("answers ok")
+
+# Internal search only for entries the knowledge base could not settle, and only once.
+from call_watcher import pending_search
+ans3 = """# Answers: m.md
+## Unanswered in the meeting
+### 1. What is Tool A? (00:00:05 [Them])
+**Status:** Not found
+**Answer:** Not found in the knowledge base.
+### 2. Who owns Tool B? (00:00:12 [Them])
+**Status:** Answered from knowledge base
+**Answer:** GCP.
+### 3. What is Tool C? (00:00:20 [Them])
+**Status:** Partly answered
+**Answer:** A deployment tool.
+### 4. What is Tool D? (00:00:30 [Them])
+**Status:** Not found
+**Answer:** Not found in the knowledge base or internal search.
+**Internal search:** tool d framework, nothing found
+## Answered in the meeting
+### 5. When is launch? (00:00:50 [Them])
+**Status:** Answered in meeting, no note found
+"""
+assert pending_search(ans3) == {"00:00:05", "00:00:20"}  # 2 is answered, 4 was searched, 5 is a meeting decision
+assert pending_search("") == frozenset()
+assert answers_view("## Unanswered in the meeting\n### 1. Q? (00:00:05 [Them])\n", searching=1).startswith("Searching internal sources for 1")
+print("search ok")

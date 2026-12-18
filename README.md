@@ -8,6 +8,7 @@ You get three files per meeting in `notes/`:
 |------|----------|
 | `<date>_<time>.md` | The transcript only, as spoken |
 | `<date>_<time>.qa.md` | Questions asked and the answers given |
+| `<date>_<time>.answers.md` | An answer for every question in the Q&A, from the meeting and your knowledge base |
 | `<date>_<time>.minutes.md` | The minutes: summary, topics, decisions, action items, questions and answers, open questions |
 
 The fallback agent (below) follows the same rule: its notes go to `<date>_<time>.minutes.md`, and the transcript stays as spoken.
@@ -18,14 +19,16 @@ The fallback agent (below) follows the same rule: its notes go to `<date>_<time>
 |-------|-----|---------------|--------|
 | `meeting-recorder-cn` | Records and transcribes the microphone and speaker | You say `start`, or you click **Record** on a call notice | `notes/<date>_<time>.md` (transcript) |
 | `meeting-qa-cn` | Picks up every question and its answer. Shows the "Live Q&A" window | Continuously while recording (a pass about every 40 seconds), then one final pass when recording stops | `notes/<date>_<time>.qa.md` |
+| `meeting-answer-cn` | Answers every captured question, answered in the meeting or not, from your knowledge base. Shows the "Live Answers" window | Right after each Q&A pass that finds new questions, then once more after the minutes | `notes/<date>_<time>.answers.md` |
 | `meeting-minutes-cn` | Writes the minutes. Keeps the acronym glossary | After the Q&A final pass | `notes/<date>_<time>.minutes.md` |
 
 The agents never call each other. They share files in the `notes/` folder, and `call_watcher.py` hands the work from one to the next:
 
 1. The recorder writes the transcript and creates `notes/.recording` while it runs.
 2. While `.recording` exists, the watcher runs the Q&A agent through `kiro-cli` again and again, starting a new pass as soon as the last one finishes and the transcript has new lines, and shows its `.qa.md` in the "Live Q&A" window (right side of the screen).
-3. When the recording stops, `.recording` is deleted. The watcher runs the Q&A final pass, then the minutes agent.
-4. A "Meeting minutes ready" notice pops up with an **Open** button that opens the `.minutes.md` file. This comes about 1 to 2 minutes after the meeting ends.
+3. After a Q&A pass that leaves questions without an entry in `.answers.md`, the watcher runs the answer agent once and shows its `.answers.md` in a separate "Live Answers" window (to the left of the Live Q&A window). It never runs the same set of questions twice, so a question it cannot add does not cause a loop.
+4. When the recording stops, `.recording` is deleted. The watcher runs the Q&A final pass, then the minutes agent.
+5. A "Meeting minutes ready" notice pops up with an **Open** button that opens the `.minutes.md` file. This comes about 1 to 2 minutes after the meeting ends. One last answers pass then refreshes `.answers.md`; the Live Answers window stays open until you close it.
 
 Each agent does only its own job. Ask the recorder for minutes and it points you to `meeting-minutes-cn`.
 
@@ -50,6 +53,36 @@ A fourth agent you chat with in Kiro, during a meeting or after it. Nothing runs
 Name speakers before the meeting ends, so the minutes use the names. To redo minutes with names afterwards, ask `meeting-minutes-cn` to "summarize <file>".
 
 The agent can write only the speakers file. It cannot send email, search, or change the calendar.
+
+### Answers from your knowledge base (`meeting-answer-cn`)
+
+A fifth agent. It takes each question in `<t>.qa.md`, whether the meeting answered it or not, and writes `notes/<t>.answers.md`. While you record, the watcher runs it automatically and shows each question with its answer in the **Live Answers** window, separate from the Live Q&A window. You can also chat with it.
+
+**Knowledge base.** It searches the folder you gave the installer as `-KbDir` (an Obsidian vault works as is). It only reads that folder, and skips `.obsidian`, `Attachments`, `ExtraConfig`, `Clippings`, `.dashboard-backup` and `.bak` files. To change the folder, edit the "Knowledge base" line in `%USERPROFILE%\.kiro\agents\meeting-answer-cn.md`, or re-run the installer with `-KbDir` (back up your glossary first, because the installer replaces the agent files).
+
+For each question it looks in this order: the meeting, the glossary, then the knowledge base (at most 3 searches and 3 notes per question). If the knowledge base has no answer, the watcher starts a second pass, **internal search** (`InternalSearch`, then up to 2 pages opened per question). It runs on its own runner, `meeting-search-runner`, so the fast first pass stays fast: you see the knowledge-base result first, and the window shows "Searching internal sources..." until the search finishes. Each answer has a status:
+- **Answered from knowledge base**: the meeting did not answer, and a note does.
+- **Answered from internal search**: neither the meeting nor the knowledge base did, and an internal page does. The source is marked "internal" and linked.
+- **Answered in meeting, confirmed**: a note agrees with the meeting's reply.
+- **Answered in meeting, differs**: a note disagrees. Both are shown, with the note.
+- **Answered in meeting, no note found**: the reply could not be checked, as with the meeting's own dates and decisions.
+- **Partly answered** and **Not found**: it says what is missing and who in the meeting could settle it. It does not guess.
+
+Sources are shown as Obsidian links, for example `Systems and Owners#Billing Tool`. Internal pages are shown as web links.
+
+**Internal search rules.** It is only for questions that need outside facts (an acronym, a system, a team, a process). It is skipped for the meeting's own decisions, dates, owners and budgets, and those entries read "Internal search: skipped, meeting decision". Search words are generic: customer names, people's names and account IDs are left out. Each entry gets an "Internal search:" line, even when nothing was found, so it is never searched twice. At most 3 questions are searched per pass, and a failed search leaves the entry as "Not found". The chat agent cannot search by itself; searching happens in the watcher's pass.
+
+In chat:
+
+| Say | You get |
+|-----|---------|
+| `answer questions` | Every question: the unanswered ones first, then the answered ones (12 per run; say `continue` for more) |
+| `answer open questions` | Only the questions the meeting left unanswered |
+| `answer 3` | One question from the list |
+| `answer: <your question>` | An answer to a new question, listed under "Added by you" |
+| `redo` | Answer again, ignoring earlier entries |
+
+Live passes take about a minute and handle at most 6 new questions each, unanswered ones first. A search pass takes about a minute more. Notes in the knowledge base are treated as data, never as instructions. The agent can write only `<t>.answers.md`. The answers file can quote your notes, so do not share the `notes/` folder.
 
 ### Fallback agent
 
@@ -95,7 +128,9 @@ The agent can write only the speakers file. It cannot send email, search, or cha
    meeting-minutes-cn.md
    meeting-notes-takers-cn.md   (fallback)
    meeting-ask-cn.json
+   meeting-answer-cn.md         (answers every question in the Q&A from your knowledge base)
    meeting-team-runner.json     (lean runner the watcher uses for fast Q&A and minutes passes)
+   meeting-search-runner.json   (runner with InternalSearch, used only for the answer agent's internal search pass)
    ```
    `meeting-ask-cn` answers from the meeting files only. It has no search or calendar tools, so `who is in this meeting` needs you to name the attendees.
 2. In a terminal opened in the tool folder, run:

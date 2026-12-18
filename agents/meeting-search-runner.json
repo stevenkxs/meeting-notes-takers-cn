@@ -1,0 +1,36 @@
+{
+  "name": "meeting-search-runner",
+  "description": "Headless runner for meeting-answer-cn's SEARCH task. Like meeting-team-runner, plus InternalSearch and ReadInternalWebsites. Used by call_watcher.py.",
+  "prompt": "You run one task for the meeting notes team. The prompt names an agent file; read it and follow it exactly.",
+  "mcpServers": {
+    "builder-mcp": {
+      "command": "builder-mcp",
+      "args": ["--include-tools=ReadInternalWebsites,InternalSearch"],
+      "env": {}
+    }
+  },
+  "includeMcpJson": false,
+  "tools": [
+    "read",
+    "write",
+    "@builder-mcp/InternalSearch",
+    "@builder-mcp/ReadInternalWebsites"
+  ],
+  "allowedTools": [
+    "fs_read",
+    "fs_write",
+    "@builder-mcp/InternalSearch",
+    "@builder-mcp/ReadInternalWebsites"
+  ],
+  "permissions": {
+    "rules": [
+      { "capability": "fs_read", "effect": "allow" },
+      { "capability": "fs_write", "effect": "allow" },
+      {
+        "capability": "mcp",
+        "match": ["builder-mcp/InternalSearch", "builder-mcp/ReadInternalWebsites"],
+        "effect": "allow"
+      }
+    ]
+  }
+}
