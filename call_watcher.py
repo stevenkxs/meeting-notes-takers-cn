@@ -111,7 +111,8 @@ def zoom_meeting_visible():
 def pid_alive(pid):
     out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True,
                          creationflags=NO_WINDOW).stdout
-    return f'"{pid}"' in out
+    # Windows reuses PIDs, so a stale lock can point at another program; only a Python process counts.
+    return f'"{pid}"' in out and out.lower().startswith('"python')
 
 
 def start_recording():
