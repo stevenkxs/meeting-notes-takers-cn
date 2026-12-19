@@ -256,4 +256,5 @@ This tool records other people's voices. Check your company's policy and get con
 | Recording will not stop | The recorder agent and the watcher wait 90 seconds, then end the process. The last few seconds may be missing |
 | No `[Them]` lines | Check the call plays through your Windows default output device, and `notes/.log.txt` shows `Speaker capture: ...` |
 | Live Answers says "Internal search unavailable", or answers never go beyond the knowledge base | Internal search needs a valid Midway sign-in. Run `mwinit`. The next search pass (when new questions arrive) uses it |
+| Watcher restarted, or the PC restarted, just after a meeting ended | Nothing to do. On start, the watcher finishes any meeting from the last 12 hours that has no minutes. It starts from the Q&A final pass, or goes straight to the minutes when that pass already ran. `notes/.watcher.log.txt` shows `team: resuming ...` |
 | Turn the watcher off | `Unregister-ScheduledTask MeetingNotesCallWatcher`, then end the `pythonw` process |

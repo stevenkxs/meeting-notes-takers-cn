@@ -120,3 +120,28 @@ assert pending_search(ans3.replace("no note found\n", "no note found\n**Internal
 assert pending_search("") == frozenset()
 assert answers_view("## Unanswered in the meeting\n### 1. Q? (00:00:05 [Them])\n", searching=1).startswith("Searching internal sources for 1")
 print("search ok")
+
+# On start, the watcher resumes recent meetings left without minutes, at the right step.
+import os, tempfile, time
+from pathlib import Path
+from call_watcher import unfinished
+d, now = Path(tempfile.mkdtemp()), time.time()
+speech = "# Meeting notes\n- **10:00:00** [Them] Hello there.\n"
+def make(name, minutes=False, qa_final=None, age_h=1, text=speech):
+    t = d / name
+    t.write_text(text, encoding="utf-8")
+    os.utime(t, (now - age_h * 3600, now - age_h * 3600))
+    if qa_final is not None:
+        t.with_suffix(".qa.md").write_text("Status: final." if qa_final else "Status: live.", encoding="utf-8")
+    if minutes:
+        t.with_suffix(".minutes.md").write_text("# Minutes", encoding="utf-8")
+    return t
+make("2026-01-01_0900.md", minutes=True)                       # done
+a = make("2026-01-01_1000.md", qa_final=True)                  # Q&A final ran: straight to minutes
+b = make("2026-01-01_1100.md", qa_final=False)                 # Q&A still live: from the final pass
+make("2026-01-01_0800.md", age_h=30)                           # too old
+make("2026-01-01_1200.md", text="# Meeting notes\n")           # no speech
+cur = make("2026-01-01_1300.md")                               # being recorded now
+make("2026-01-01_1400.minutes.md")                             # not a transcript
+assert unfinished(d, cur, now) == [(a, "minutes"), (b, "final")], unfinished(d, cur, now)
+print("resume ok")

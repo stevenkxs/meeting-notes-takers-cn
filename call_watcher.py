@@ -261,6 +261,26 @@ def replace_text(box, body: str):
         box.yview(top)
 
 
+TRANSCRIPT = re.compile(r"^\d{4}-\d\d-\d\d_\d{4}\.md$")
+RESUME_HOURS = 12  # on start, finish meetings this recent that a stopped watcher left without minutes
+
+
+def unfinished(notes: Path, current, now: float):
+    """Recent transcripts left without minutes (watcher restarted mid hand-off), oldest first, as
+    (transcript, step): "minutes" when the Q&A final pass already ran, else "final".
+    ponytail: decided from files only, so a failed minutes run is retried once per watcher start."""
+    out = []
+    for t in sorted(notes.glob("*.md")):
+        if not TRANSCRIPT.match(t.name) or t == current or now - t.stat().st_mtime > RESUME_HOURS * 3600:
+            continue
+        m, qa = t.with_suffix(".minutes.md"), t.with_suffix(".qa.md")
+        if (m.exists() and m.stat().st_mtime >= t.stat().st_mtime) or not has_speech(t):
+            continue
+        qa_final = qa.exists() and qa.stat().st_mtime >= t.stat().st_mtime and "Status: final" in qa.read_text(encoding="utf-8")
+        out.append((t, "minutes" if qa_final else "final"))
+    return out
+
+
 class Team:
     """Hands each recording from the recorder to the Q&A tracker, then to the minutes writer.
     Runs one agent at a time. Driven by the watcher's poll loop."""
@@ -286,6 +306,15 @@ class Team:
         self.ans_state = None
         self.search_t = None  # meeting whose answers pass just finished; check it for questions to search
         self.search_tried = {}  # meeting -> questions internal search was last started for
+        # A watcher restart loses the hand-off queue, so pick up recent meetings left without minutes.
+        try:
+            current = Path(REC.read_text(encoding="utf-8").splitlines()[0])
+        except (OSError, IndexError):
+            current = None
+        self.minutes_due = []
+        for t, step in unfinished(NOTES, current, time.time()):
+            (self.minutes_due if step == "minutes" else self.done).append(t)
+            log(f"team: resuming {t.name} at its {step} step (left unfinished before this watcher started)")
 
     def step(self):
         now = time.time()
@@ -339,7 +368,11 @@ class Team:
             elif kind in ("answers", "answers_final"):
                 self.search_t = t
         if self.job is None:
-            if self.done:
+            if self.minutes_due:  # resumed after a restart: the Q&A final pass already ran
+                t = self.minutes_due.pop(0)
+                self.job_kind, self.job_t = "minutes", t
+                self.job, self.job_started = run_agent(MINUTES_AGENT, "MINUTES", t)
+            elif self.done:
                 t = self.done.pop(0)
                 if has_speech(t):
                     self.job_kind, self.job_t = "final", t
