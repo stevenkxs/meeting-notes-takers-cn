@@ -13,12 +13,16 @@
   "tools": [
     "read",
     "write",
+    "grep",
+    "glob",
     "@builder-mcp/InternalSearch",
     "@builder-mcp/ReadInternalWebsites"
   ],
   "allowedTools": [
     "fs_read",
     "fs_write",
+    "grep",
+    "glob",
     "@builder-mcp/InternalSearch",
     "@builder-mcp/ReadInternalWebsites"
   ],

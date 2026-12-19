@@ -115,7 +115,8 @@ ans3 = """# Answers: m.md
 ### 5. When is launch? (00:00:50 [Them])
 **Status:** Answered in meeting, no note found
 """
-assert pending_search(ans3) == {"00:00:05", "00:00:20"}  # 2 is answered, 4 was searched, 5 is a meeting decision
+assert pending_search(ans3) == {"00:00:05", "00:00:20", "00:00:50"}  # 2 is answered, 4 was searched; 5 gets its reply checked
+assert pending_search(ans3.replace("no note found\n", "no note found\n**Internal search:** skipped, meeting decision\n")) == {"00:00:05", "00:00:20"}
 assert pending_search("") == frozenset()
 assert answers_view("## Unanswered in the meeting\n### 1. Q? (00:00:05 [Them])\n", searching=1).startswith("Searching internal sources for 1")
 print("search ok")

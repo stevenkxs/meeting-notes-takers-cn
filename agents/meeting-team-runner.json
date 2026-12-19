@@ -4,7 +4,7 @@
   "prompt": "You run one task for the meeting notes team. The prompt names an agent file; read it and follow it exactly.",
   "mcpServers": {},
   "includeMcpJson": false,
-  "tools": ["fs_read", "fs_write"],
-  "allowedTools": ["fs_read", "fs_write"],
+  "tools": ["fs_read", "fs_write", "grep", "glob"],
+  "allowedTools": ["fs_read", "fs_write", "grep", "glob"],
   "resources": []
 }

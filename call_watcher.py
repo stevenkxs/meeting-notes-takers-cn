@@ -43,7 +43,7 @@ RUNNER = ["--agent", "meeting-team-runner"]
 # The SEARCH task (internal search for questions the knowledge base could not answer) needs MCP tools,
 # so it has its own runner. No fallback: if it fails, the entry simply stays "Not found".
 SEARCH_RUNNER = ["--agent", "meeting-search-runner"]
-SEARCH_TRUST = "fs_read,fs_write,read,write,@builder-mcp/InternalSearch,@builder-mcp/ReadInternalWebsites"
+SEARCH_TRUST = "fs_read,fs_write,read,write,grep,glob,@builder-mcp/InternalSearch,@builder-mcp/ReadInternalWebsites"
 APPS = {"teams": "Teams", "zoom": "Zoom", "slack": "Slack"}
 POLL_MS = 3000
 END_GRACE = 15  # seconds the mic must stay free before the call counts as ended (used before recording starts)
@@ -136,7 +136,7 @@ def has_speech(t: Path):
     return t.exists() and "\n- **" in t.read_text(encoding="utf-8")
 
 
-def run_agent(agent: Path, task: str, t: Path, runner=None, trust="fs_read,fs_write,read,write"):
+def run_agent(agent: Path, task: str, t: Path, runner=None, trust="fs_read,fs_write,read,write,grep,glob"):
     """Run one team agent headless. `kiro-cli --agent` cannot load these .md agents, so the
     prompt points it at the agent file instead. `runner` overrides the lean default (the SEARCH
     task needs one that has InternalSearch)."""
@@ -207,14 +207,19 @@ def pending_answers(qa: str, answers: str) -> frozenset:
     return frozenset(_sections(qa, _QA_Q, kind) - _sections(answers, _ANS_Q, kind))
 
 
+# Statuses the knowledge base could not settle: internal search answers the first two and checks the
+# meeting's own unchecked reply in the third.
+SEARCHABLE = ("Not found", "Partly answered", "Answered in meeting, no note found")
+
+
 def pending_search(answers: str) -> frozenset:
-    """Times of entries the knowledge base could not settle ("Not found" or "Partly answered") that
-    internal search has not tried yet (no "**Internal search:**" line)."""
+    """Times of entries the knowledge base could not settle (see SEARCHABLE) that internal search
+    has not tried yet (no "**Internal search:**" line)."""
     keys = set()
     for block in re.split(r"(?m)^(?=### )", answers):
         head = _ANS_Q.match(block)
         status = re.search(r"\*\*Status:\*\*\s*(.+)", block)
-        if head and status and status.group(1).strip().startswith(("Not found", "Partly answered")) \
+        if head and status and status.group(1).strip().startswith(SEARCHABLE) \
                 and "**Internal search:**" not in block:
             keys.add(head.group(1))
     return frozenset(keys)

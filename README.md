@@ -255,4 +255,5 @@ This tool records other people's voices. Check your company's policy and get con
 | Strange text in the wrong language | Start with `start language <code>`. Auto-detect can guess wrong on silence or noise |
 | Recording will not stop | The recorder agent and the watcher wait 90 seconds, then end the process. The last few seconds may be missing |
 | No `[Them]` lines | Check the call plays through your Windows default output device, and `notes/.log.txt` shows `Speaker capture: ...` |
+| Live Answers says "Internal search unavailable", or answers never go beyond the knowledge base | Internal search needs a valid Midway sign-in. Run `mwinit`. The next search pass (when new questions arrive) uses it |
 | Turn the watcher off | `Unregister-ScheduledTask MeetingNotesCallWatcher`, then end the `pythonw` process |
