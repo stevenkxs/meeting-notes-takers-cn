@@ -1,6 +1,6 @@
 {
   "name": "meeting-search-runner",
-  "description": "Headless runner for meeting-answer-cn's SEARCH task. Like meeting-team-runner, plus InternalSearch and ReadInternalWebsites. Used by call_watcher.py.",
+  "description": "Headless runner for meeting-answer-cn's RESEARCH runs (questions the user pastes into Live Answers). Like meeting-team-runner, plus InternalSearch and ReadInternalWebsites. Used by call_watcher.py.",
   "prompt": "You run one task for the meeting notes team. The prompt names an agent file; read it and follow it exactly.",
   "mcpServers": {
     "builder-mcp": {

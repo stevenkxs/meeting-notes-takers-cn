@@ -28,20 +28,20 @@ NOTES = Path(_CFG.read_text(encoding="utf-8").strip()) if _CFG.exists() else TOO
 REC, STOP = NOTES / ".recording", NOTES / ".stop"
 AGENTS = Path.home() / ".kiro" / "agents"
 QA_AGENT, MINUTES_AGENT = AGENTS / "meeting-qa-cn.md", AGENTS / "meeting-minutes-cn.md"
-ANSWER_AGENT = AGENTS / "meeting-answer-cn.md"  # answers every question in the Q&A from the knowledge base
+ANSWER_AGENT = AGENTS / "meeting-answer-cn.md"  # researches questions the user pastes into the Live Answers window
 # Live passes run back to back: the next starts as soon as one finishes and the transcript has new
 # lines. A pass takes about 30 to 60 s with the lean runner below.
 # ponytail: one agent runs at a time, so a final pass can wait for a live pass to end.
 QA_EVERY = 0  # minimum seconds between the starts of live Q&A passes
 QA_FIRST = 20  # first live pass this long after recording starts
 # A kiro-cli run that has not exited by then is killed, so one hung run cannot block the team.
-JOB_TIMEOUT = {"update": 150, "final": 300, "minutes": 300, "answers": 240, "answers_final": 420, "search": 300}
+JOB_TIMEOUT = {"update": 150, "final": 300, "minutes": 300, "research": 480}
 # Lean runner: an agent with no MCP servers and file tools only, so kiro-cli skips loading the
 # user's MCP servers. (kiro-cli 3.0 removed the faster v1 engine.) If a run on it fails, the
 # watcher falls back to the default kiro-cli setup and logs it.
 RUNNER = ["--agent", "meeting-team-runner"]
-# The SEARCH task (internal search for questions the knowledge base could not answer) needs MCP tools,
-# so it has its own runner. No fallback: if it fails, the entry simply stays "Not found".
+# RESEARCH (knowledge base, then internal search) needs MCP tools, so it has its own runner.
+# No fallback: if it fails, no answer is written and .research.log.txt says why.
 SEARCH_RUNNER = ["--agent", "meeting-search-runner"]
 SEARCH_TRUST = "fs_read,fs_write,read,write,grep,glob,@builder-mcp/InternalSearch,@builder-mcp/ReadInternalWebsites"
 APPS = {"teams": "Teams", "zoom": "Zoom", "slack": "Slack"}
@@ -136,16 +136,17 @@ def has_speech(t: Path):
     return t.exists() and "\n- **" in t.read_text(encoding="utf-8")
 
 
-def run_agent(agent: Path, task: str, t: Path, runner=None, trust="fs_read,fs_write,read,write,grep,glob"):
+def run_agent(agent: Path, task: str, t: Path, runner=None, trust="fs_read,fs_write,read,write,grep,glob",
+              log_file=".team.log.txt", extra=""):
     """Run one team agent headless. `kiro-cli --agent` cannot load these .md agents, so the
-    prompt points it at the agent file instead. `runner` overrides the lean default (the SEARCH
-    task needs one that has InternalSearch)."""
+    prompt points it at the agent file instead. `runner` overrides the lean default (RESEARCH
+    needs one that has InternalSearch); `extra` is appended to the prompt."""
     runner = RUNNER if runner is None else runner
     prompt = (f"You are the agent defined in {agent}. Read that file first and follow it exactly. "
               f"Do its {task} task for the transcript file {t}. "
-              f"Nobody is watching this session: do not ask questions.")
+              f"Nobody is watching this session: do not ask questions. {extra}").strip()
     # ponytail: trusts read/write only (no shell); file writes are not limited to the team's files.
-    with (NOTES / ".team.log.txt").open("a", encoding="utf-8") as f:
+    with (NOTES / log_file).open("a", encoding="utf-8") as f:
         f.write(f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} {agent.stem} {task} {t.name}\n")
         f.flush()
         p = subprocess.Popen(["kiro-cli", "chat", "--no-interactive", *runner,
@@ -182,54 +183,17 @@ def live_qa_text(transcript: str, qa: str) -> str:
     return body
 
 
-_QA_Q = re.compile(r"^- \*\*(\d\d:\d\d:\d\d)\b[^*]*\*\*", re.M)
-_ANS_Q = re.compile(r"^### \d+\..*\((\d\d:\d\d:\d\d)\b", re.M)
+MAX_QUESTION = 1000  # characters kept from one pasted question
 
 
-def _sections(text: str, line_re, kind_of):
-    """{(time, answered)} for every question line, by the "## ..." section it sits under."""
-    keys, answered = set(), None
-    for ln in text.splitlines():
-        if ln.startswith("## "):
-            answered = kind_of(ln)
-        elif answered is not None:
-            m = line_re.match(ln)
-            if m:
-                keys.add((m.group(1), answered))
-    return keys
+def clean_question(text: str) -> str:
+    """A pasted question as one line: whitespace collapsed, length capped. '' if nothing is left."""
+    return " ".join(text.split())[:MAX_QUESTION]
 
 
-def pending_answers(qa: str, answers: str) -> frozenset:
-    """Questions in <t>.qa.md that <t>.answers.md has no entry for yet, as (time, answered) keys.
-    A question that moved from Unanswered to Answered counts as new, so its entry gets refreshed."""
-    def kind(h):  # "## Answered", "## Unanswered in the meeting"; other headings (Added by you) are not questions
-        return False if "Unanswered" in h else (True if "Answered" in h else None)
-    return frozenset(_sections(qa, _QA_Q, kind) - _sections(answers, _ANS_Q, kind))
-
-
-# Statuses the knowledge base could not settle: internal search answers the first two and checks the
-# meeting's own unchecked reply in the third.
-SEARCHABLE = ("Not found", "Partly answered", "Answered in meeting, no note found")
-
-
-def pending_search(answers: str) -> frozenset:
-    """Times of entries the knowledge base could not settle (see SEARCHABLE) that internal search
-    has not tried yet (no "**Internal search:**" line)."""
-    keys = set()
-    for block in re.split(r"(?m)^(?=### )", answers):
-        head = _ANS_Q.match(block)
-        status = re.search(r"\*\*Status:\*\*\s*(.+)", block)
-        if head and status and status.group(1).strip().startswith(SEARCHABLE) \
-                and "**Internal search:**" not in block:
-            keys.add(head.group(1))
-    return frozenset(keys)
-
-
-def answers_view(answers: str, waiting: int = 0, searching: int = 0) -> str:
-    """Live Answers window text: each question with its answer, markdown marks removed."""
-    out = [f"Working on {waiting} new question(s)...\n"] if waiting else []
-    if searching:
-        out.append(f"Searching internal sources for {searching} question(s)...\n")
+def answers_view(answers: str, status: str = "") -> str:
+    """Live Answers window text: each researched question with its answer, markdown marks removed."""
+    out = [status] if status else []
     for ln in answers.splitlines():
         if ln.startswith("# ") or not ln.strip():
             continue
@@ -241,7 +205,7 @@ def answers_view(answers: str, waiting: int = 0, searching: int = 0) -> str:
             out.append(ln)
     text = "\n".join(out).replace("**", "")
     text = re.sub(r"\[\[([^\]|]+)(?:\|[^\]]*)?\]\]", r"\1", text)  # Obsidian link -> its target
-    return re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text).strip() + "\n"
+    return re.sub(r"\[([^\]]+)\]\(([^)]*)\)", r"\1 (\2)", text).strip() + "\n"  # keep the URL so it can be copied
 
 
 def replace_text(box, body: str):
@@ -281,6 +245,111 @@ def unfinished(notes: Path, current, now: float):
     return out
 
 
+class Research:
+    """The Live Answers window: the user pastes a question, meeting-answer-cn researches it (knowledge
+    base, then internal search) and the answer shows in the window. Runs only on the user's input,
+    one question at a time, in its own slot so a long research never delays the Live Q&A."""
+
+    def __init__(self, root):
+        self.root = root
+        self.queue = []  # (meeting, question) waiting
+        self.job = self.job_q = self.job_t = None
+        self.job_started = 0.0
+        self.t = None  # meeting the window belongs to (current recording, else the last one)
+        self.dismissed = None  # meeting whose window the user closed
+        self.win = self.box = self.entry = None
+        self.state = None
+
+    def ask(self, text: str):
+        q = clean_question(text)
+        if q and self.t:
+            self.queue.append((self.t, q))
+            log(f"research: question queued for {self.t.name} ({len(q)} chars)")
+        self.render(force=True)
+
+    def step(self, live):
+        if live and live != self.t:  # a new recording: the window opens for it
+            self.t, self.dismissed = live, None
+        now = time.time()
+        if self.job and self.job.poll() is None and now - self.job_started > JOB_TIMEOUT["research"]:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.job.pid)], capture_output=True, creationflags=NO_WINDOW)
+            self.job.wait()
+            log(f"research: timed out after {JOB_TIMEOUT['research']} s, killed")
+        if self.job and self.job.poll() is not None:
+            log(f"research for {self.job_t.name} finished (code {self.job.returncode})")
+            self.job = self.job_q = None
+        if self.job is None and self.queue and ANSWER_AGENT.exists():
+            self.job_t, self.job_q = self.queue.pop(0)
+            self.job, self.job_started = run_agent(
+                ANSWER_AGENT, "RESEARCH", self.job_t, SEARCH_RUNNER, SEARCH_TRUST, log_file=".research.log.txt",
+                extra=f"The user's question (their own words, between the markers): <<<{self.job_q}>>>")
+        if self.t and self.t != self.dismissed and ANSWER_AGENT.exists() and (live or self.win):
+            self.open()
+            self.render()
+
+    def status(self) -> str:
+        parts = []
+        if self.job_q:
+            mins = int(time.time() - self.job_started) // 60
+            parts.append(f"Researching ({mins} min): {self.job_q[:120]}")
+        if self.queue:
+            parts.append(f"{len(self.queue)} more question(s) waiting")
+        return ("\n".join(parts) + "\n") if parts else ""
+
+    def open(self):
+        if self.win:
+            return
+        w = self.win = tk.Toplevel(self.root, bg=DARK)
+        w.title("Live Answers")
+        w.attributes("-topmost", True)
+        w.attributes("-alpha", 0.95)
+        w.geometry(f"480x520+{max(0, w.winfo_screenwidth() - 980)}+230")  # left of the Live Q&A window
+        tk.Label(w, text="Paste a question, then press Enter (Shift+Enter for a new line).", fg=MUTED, bg=DARK,
+                 font=("Segoe UI", 9)).pack(side="bottom", anchor="w", padx=12, pady=(0, 8))
+        row = tk.Frame(w, bg=DARK)
+        row.pack(side="bottom", fill="x", padx=10, pady=(4, 2))
+        self.entry = tk.Text(row, height=3, wrap="word", font=("Segoe UI", 11), relief="flat", padx=6, pady=4)
+        self.entry.pack(side="left", fill="x", expand=True)
+        tk.Button(row, text="Ask", width=8, command=self.submit).pack(side="left", padx=(6, 0))
+        self.entry.bind("<Return>", lambda e: (self.submit(), "break")[1])
+        self.box = tk.Text(w, fg=TEXT, bg=DARK, font=("Segoe UI", 11), wrap="word", relief="flat", padx=12, pady=10)
+        self.box.pack(fill="both", expand=True)
+        w.protocol("WM_DELETE_WINDOW", lambda: (setattr(self, "dismissed", self.t), self.close()))
+        self.state = None
+        self.entry.focus_set()
+
+    def submit(self):
+        self.ask(self.entry.get("1.0", "end"))
+        self.entry.delete("1.0", "end")
+
+    def render(self, force=False):
+        if not self.win:
+            return
+        ans = self.t.with_suffix(".answers.md")
+        status = self.status()
+        state = (self.t, ans.stat().st_mtime if ans.exists() else None, status)
+        if state == self.state and not force:
+            return
+        self.state = state
+        body = ans.read_text(encoding="utf-8") if ans.exists() else ""
+        text = answers_view(body, status)
+        replace_text(self.box, text if body.strip() or status else
+                     "Paste a question below. It is researched in your knowledge base and internal sources, "
+                     "and the answer shows here, newest first. A research takes about 2 to 5 minutes.\n")
+
+    def close(self):
+        if self.win:
+            self.win.destroy()
+        self.win = self.box = self.entry = None
+
+    def reopen(self):
+        """The recording window's Ask button: bring the window back after it was closed."""
+        self.dismissed = None
+        if self.t:
+            self.open()
+            self.render(force=True)
+
+
 class Team:
     """Hands each recording from the recorder to the Q&A tracker, then to the minutes writer.
     Runs one agent at a time. Driven by the watcher's poll loop."""
@@ -297,15 +366,7 @@ class Team:
         self.win = self.box = None
         self.win_t, self.win_mtime = None, None
         self.qa_dismissed = None  # meeting whose Live Q&A window the user closed
-        # Live Answers: a separate window and its own agent passes, run right after a Q&A pass.
-        self.want_answers = False  # a Q&A pass just finished, so new questions may be waiting
-        self.ans_tried = None  # questions the last answers pass was started for; never repeat the same set
-        self.answer_final = []  # meetings waiting for the answers pass that follows the minutes
-        self.awin = self.abox = None
-        self.ans_t = self.ans_dismissed = None  # meeting shown in, or closed from, the Live Answers window
-        self.ans_state = None
-        self.search_t = None  # meeting whose answers pass just finished; check it for questions to search
-        self.search_tried = {}  # meeting -> questions internal search was last started for
+        self.research = Research(root)  # Live Answers: researches only what the user pastes in
         # A watcher restart loses the hand-off queue, so pick up recent meetings left without minutes.
         try:
             current = Path(REC.read_text(encoding="utf-8").splitlines()[0])
@@ -350,10 +411,9 @@ class Team:
             self.job = self.job_kind = None
             if not timed_out:
                 log(f"team: {kind} for {t.name} finished (code {code})")
-            if code != 0 and not timed_out and kind != "search" and runner_failed():  # retry the same task on the fallback setup
+            if code != 0 and not timed_out and runner_failed():  # retry the same task on the fallback setup
                 agent, task = {"update": (QA_AGENT, "UPDATE"), "final": (QA_AGENT, "FINAL"),
-                               "minutes": (MINUTES_AGENT, "MINUTES"), "answers": (ANSWER_AGENT, "LIVE"),
-                               "answers_final": (ANSWER_AGENT, "FINAL")}[kind]
+                               "minutes": (MINUTES_AGENT, "MINUTES")}[kind]
                 self.job_kind, self.job_t = kind, t
                 self.job, self.job_started = run_agent(agent, task, t)
             elif kind == "final":
@@ -361,12 +421,6 @@ class Team:
                 self.job, self.job_started = run_agent(MINUTES_AGENT, "MINUTES", t)
             elif kind == "minutes":
                 self.notify(t)
-                if ANSWER_AGENT.exists() and t.with_suffix(".qa.md").exists():
-                    self.answer_final.append(t)  # after the notice, so the minutes are never delayed
-            elif kind == "update":
-                self.want_answers = True
-            elif kind in ("answers", "answers_final"):
-                self.search_t = t
         if self.job is None:
             if self.minutes_due:  # resumed after a restart: the Q&A final pass already ran
                 t = self.minutes_due.pop(0)
@@ -380,26 +434,6 @@ class Team:
                 else:
                     log(f"team: no speech in {t.name}, no Q&A or minutes")
                     self.close_window()
-            elif self.answer_final:
-                t = self.answer_final.pop(0)
-                if self.pending(t):
-                    self.job_kind, self.job_t = "answers_final", t
-                    self.job, self.job_started = run_agent(ANSWER_AGENT, "FINAL", t)
-            elif self.search_t:
-                t, self.search_t = self.search_t, None
-                ans = t.with_suffix(".answers.md")
-                pend = pending_search(ans.read_text(encoding="utf-8")) if ans.exists() else frozenset()
-                if pend and pend != self.search_tried.get(t):  # same set as last time: it could not settle them, do not loop
-                    self.search_tried[t] = pend
-                    self.job_kind, self.job_t = "search", t
-                    self.job, self.job_started = run_agent(ANSWER_AGENT, "SEARCH", t, SEARCH_RUNNER, SEARCH_TRUST)
-            elif self.live and not self.no_live and self.want_answers and ANSWER_AGENT.exists():
-                self.want_answers = False
-                pend = self.pending(self.live)
-                if pend and pend != self.ans_tried:  # an unchanged set means the agent could not add them; do not loop
-                    self.ans_tried = pend
-                    self.job_kind, self.job_t = "answers", self.live
-                    self.job, self.job_started = run_agent(ANSWER_AGENT, "LIVE", self.live)
             elif self.live and not self.no_live and now - self.last_qa >= QA_EVERY:
                 size = self.live.stat().st_size if self.live.exists() else 0
                 self.last_qa = now
@@ -408,51 +442,7 @@ class Team:
                     self.job_kind, self.job_t = "update", self.live
                     self.job, self.job_started = run_agent(QA_AGENT, "UPDATE", self.live)
         self.show_qa()
-        self.show_answers()
-
-    def pending(self, t: Path) -> frozenset:
-        qa, ans = t.with_suffix(".qa.md"), t.with_suffix(".answers.md")
-        read = lambda p: p.read_text(encoding="utf-8") if p.exists() else ""
-        return pending_answers(read(qa), read(ans))
-
-    # --- Live Answers window (separate from Live Q&A) ----------------------------------------
-    def show_answers(self):
-        """Show <t>.answers.md: each question with its answer, for the meeting being recorded, or
-        for the final answers pass. It stays open after that until the user closes it."""
-        if not ANSWER_AGENT.exists():
-            return
-        t = self.live if (self.live and not self.no_live) else (self.job_t if self.job_kind == "answers_final" else self.ans_t)
-        if t is None or t == self.ans_dismissed:
-            return
-        ans = t.with_suffix(".answers.md")
-        if self.awin is None:
-            if not ans.exists() and not (self.job_kind == "answers" and self.job_t == t):
-                return  # nothing to show yet; opens when the first answers pass starts or finishes
-            w = self.awin = tk.Toplevel(self.root, bg=DARK)
-            w.title("Live Answers")
-            w.attributes("-topmost", True)
-            w.attributes("-alpha", 0.92)
-            w.geometry(f"460x420+{max(0, w.winfo_screenwidth() - 960)}+230")  # left of the Live Q&A window
-            self.abox = tk.Text(w, fg=TEXT, bg=DARK, font=("Segoe UI", 11), wrap="word", relief="flat", padx=12, pady=10)
-            self.abox.pack(fill="both", expand=True)
-            w.protocol("WM_DELETE_WINDOW", lambda t=t: (setattr(self, "ans_dismissed", t), self.close_answers()))
-            self.ans_state = None
-        self.ans_t = t
-        waiting = len(self.pending(t)) if (t == self.live or self.job_kind in ("answers", "answers_final")) else 0
-        body = ans.read_text(encoding="utf-8") if ans.exists() else ""
-        searching = len(pending_search(body)) if (self.job_kind == "search" and self.job_t == t) else 0
-        state = (t, ans.stat().st_mtime if ans.exists() else None, waiting, searching)
-        if state == self.ans_state:
-            return
-        self.ans_state = state
-        text = answers_view(body, waiting, searching)
-        replace_text(self.abox, text if ans.exists() else
-                     (f"Working on {waiting} question(s)...\n" if waiting else "Answers appear here after the first Q&A pass.\n"))
-
-    def close_answers(self):
-        if self.awin:
-            self.awin.destroy()
-        self.awin = self.abox = None
+        self.research.step(self.live)
 
     # --- Live Q&A window -------------------------------------------------------------------
     def show_qa(self):
@@ -578,7 +568,11 @@ class Watcher:
         w.attributes("-topmost", True)
         w.geometry(f"300x110+{w.winfo_screenwidth() - 320}+40")
         tk.Label(w, text="Recording this call", fg="#FFFFFF", bg="#161D26", font=("Segoe UI", 12)).pack(padx=16, pady=(14, 4), anchor="w")
-        tk.Button(w, text="Stop", width=12, command=self.stop_now).pack(pady=8)
+        row = tk.Frame(w, bg="#161D26")
+        row.pack(pady=8)
+        tk.Button(row, text="Stop", width=10, command=self.stop_now).pack(side="left", padx=4)
+        if ANSWER_AGENT.exists():  # brings back the Live Answers window after it was closed
+            tk.Button(row, text="Ask", width=10, command=self.team.research.reopen).pack(side="left", padx=4)
         w.protocol("WM_DELETE_WINDOW", lambda: None)  # only Stop ends it, so a stray close does not hide the button
 
     def stop_now(self):
