@@ -9,10 +9,12 @@ Agents run headless through kiro-cli. Usage:  pythonw call_watcher.py  (Task Sch
 Logs: notes/.watcher.log.txt (watcher), notes/.team.log.txt (agent runs)
 """
 import ctypes
+import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 import winreg
@@ -88,12 +90,58 @@ def call_app():
                     continue
                 if start and not stop:
                     return app
+    # This Windows build (26200) stopped updating the registry flag above in Nov 2026, so also ask
+    # the audio engine which apps are recording right now. Slack huddles are found only this way.
+    app = mic_session_app()
+    if app:
+        return app
     # Zoom Workplace often does not report its microphone use to Windows, so also look for its
     # meeting window (window class seen on Zoom Workplace, Nov 2026). Zoom keeps a hidden copy of
     # that window after the meeting ends, so only a visible one counts (minimized still counts).
     if zoom_meeting_visible():
         return "Zoom"
     return None
+
+
+def mic_session_app():
+    """Call app with an active microphone (capture) audio session on any input device, else None."""
+    try:
+        import comtypes
+        from comtypes import CLSCTX_ALL
+        from pycaw.pycaw import IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator
+        from pycaw.constants import CLSID_MMDeviceEnumerator
+        comtypes.CoInitialize()
+        en = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, CLSCTX_ALL)
+        devs = en.EnumAudioEndpoints(1, 1)  # eCapture, DEVICE_STATE_ACTIVE
+        for d in range(devs.GetCount()):
+            # QueryInterface, not ctypes.cast: a cast skips COM reference counting, and the freed object
+            # crashed the watcher (0xC0000005 in _ctypes.pyd) every few hours (22-24 Dec 2026).
+            mgr = devs.Item(d).Activate(IAudioSessionManager2._iid_, CLSCTX_ALL, None)
+            sessions = mgr.QueryInterface(IAudioSessionManager2).GetSessionEnumerator()
+            for i in range(sessions.GetCount()):
+                s = sessions.GetSession(i).QueryInterface(IAudioSessionControl2)
+                if s.GetState() == 1 and s.GetProcessId():  # AudioSessionStateActive
+                    name = exe_name(s.GetProcessId())
+                    app = next((v for k, v in APPS.items() if k in name), None)
+                    if app:
+                        return app
+    except Exception as e:  # never let an audio API hiccup stop the watcher
+        log(f"mic session check failed: {e!r}")
+    return None
+
+
+def exe_name(pid):
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf, n = ctypes.create_unicode_buffer(520), ctypes.c_ulong(520)
+        ok = k.QueryFullProcessImageNameW(ctypes.c_void_p(h), 0, buf, ctypes.byref(n))
+        return buf.value.rsplit("\\", 1)[-1].lower() if ok else ""
+    finally:
+        k.CloseHandle(ctypes.c_void_p(h))
 
 
 def zoom_meeting_visible():
@@ -120,12 +168,67 @@ def pid_alive(pid):
     return f'"{pid}"' in out and out.lower().startswith('"python')
 
 
+class CallVoices:
+    """Voiceprints of the current call, in this process's memory only (never written to disk).
+    The recorder prints each update as a VOICE line; a recorder started again in the same call gets
+    them back on stdin, so Speaker A stays Speaker A. forget() runs when the call ends or Stop is pressed."""
+    def __init__(self):
+        self.forget()
+
+    def forget(self):
+        # gen changes, so a recorder still flushing after Stop cannot add its voices back
+        self.voices, self.next, self.files, self.gen = {}, 0, [], getattr(self, "gen", 0) + 1
+
+    def seed(self):
+        used = [0]  # highest label in this call's transcripts, in case voices were lost (watcher restart)
+        for f in self.files:
+            try:
+                used += [ord(c) - 64 for c in re.findall(r"\[Them: Speaker ([A-Z])\]", f.read_text(encoding="utf-8"))]
+            except OSError:
+                pass
+        return {"voices": dict(self.voices), "next": max(self.next, *used)}
+
+    def pump(self, pipe, gen):
+        """Thread: keep VOICE lines in memory, copy every other line to .log.txt as before."""
+        for raw in pipe:
+            line = raw.decode("utf-8", errors="replace")
+            i = line.find("VOICE [")
+            if i >= 0:
+                try:
+                    if gen != self.gen:
+                        raise ValueError("recording already forgotten")
+                    label, vec, n = json.loads(line[i + 6:])
+                    self.voices[label] = (vec, n)
+                    self.next = max(self.next, ord(label[-1]) - 64 if len(label) == 9 else int(label.split()[-1]))
+                except (ValueError, TypeError):
+                    pass
+                line = line[:i] + "\n" if i else ""
+            if line.strip():
+                try:
+                    with (NOTES / ".log.txt").open("a", encoding="utf-8") as lo:
+                        lo.write(line)
+                except OSError:
+                    pass
+
+
+VOICES = CallVoices()
+
+
 def start_recording():
-    """Same launch as the agent's START command."""
+    """Same launch as the agent's START command, plus voice labels carried across recorder restarts."""
     out = NOTES / f"{datetime.now():%Y-%m-%d_%H%M}.md"
-    with (NOTES / ".log.txt").open("w") as lo, (NOTES / ".err.txt").open("w") as le:
-        p = subprocess.Popen([str(PYTHON), "-u", str(TOOL / "mic_notes.py"), "--model", "base", "--out", str(out)],
-                             cwd=TOOL, stdout=lo, stderr=le, creationflags=NO_WINDOW)
+    (NOTES / ".log.txt").write_text("", encoding="utf-8")
+    with (NOTES / ".err.txt").open("w") as le:
+        p = subprocess.Popen([str(PYTHON), "-u", str(TOOL / "mic_notes.py"), "--model", "base", "--out", str(out),
+                              "--voices-stdin"], cwd=TOOL, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=le, creationflags=NO_WINDOW)
+    try:
+        p.stdin.write((json.dumps(VOICES.seed()) + "\n").encode("utf-8"))
+        p.stdin.close()
+    except OSError:
+        pass
+    VOICES.files.append(out)
+    threading.Thread(target=VOICES.pump, args=(p.stdout, VOICES.gen), daemon=True).start()
     REC.write_text(f"{out}\n{p.pid}", encoding="utf-8")
     # No captions.py window by default; Windows Live Captions is the user's own choice (not read by the recorder).
     log(f"recording -> {out} (pid {p.pid})")
@@ -526,6 +629,7 @@ class Watcher:
                 subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=NO_WINDOW)
 
         self.out, self.proc, self.state, self.app = Path(out), Proc(), "recording", "The"
+        VOICES.files.append(Path(out))
         self.show_rec()
         log(f"took over running recording {Path(out).name} (pid {pid})")
 
@@ -579,6 +683,7 @@ class Watcher:
         if self.state == "recording":
             log("Stop pressed, stopping")
             STOP.touch()
+            VOICES.forget()
             self.state, self.stop_at = "stopping", time.time()
 
     def close_rec(self):
@@ -609,6 +714,9 @@ class Watcher:
         elif self.free_since is None:
             self.free_since = now
         call_over = not app and now - self.free_since >= END_GRACE
+        if call_over and self.state in ("idle", "declined", "asking") and (VOICES.voices or VOICES.files):
+            VOICES.forget()  # the call ended: drop its voiceprints
+            log("call ended, voice labels forgotten")
 
         if self.state == "idle":
             if app and not REC.exists():  # a recording started by hand is left alone
@@ -639,6 +747,7 @@ class Watcher:
             elif not app and now - self.free_since >= REC_GRACE:
                 log(f"{self.app} call gone for {REC_GRACE} s, stopping")
                 STOP.touch()
+                VOICES.forget()
                 self.state, self.stop_at = "stopping", now
         elif self.state == "stopping":
             if self.proc.poll() is not None:

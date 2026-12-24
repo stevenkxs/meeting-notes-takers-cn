@@ -54,7 +54,32 @@ p.add_argument("--save-audio", action="store_true",
 p.add_argument("--them-engine", choices=("livecaptions", "whisper"), default="whisper",
                help="whisper (default): transcribe the speaker audio itself, so Windows Live Captions can be "
                     "on or off; livecaptions: read the Live Captions window instead (falls back to Whisper)")
+p.add_argument("--no-speaker-id", action="store_true", help="do not label [Them] lines by voice (Speaker A, B...)")
+p.add_argument("--voices-stdin", action="store_true",
+               help="used by call_watcher.py: read earlier voices of this call from stdin, print updates as VOICE lines")
 args = p.parse_args()
+
+
+class SafeOut:
+    """With --voices-stdin, stdout is the watcher's pipe; if the watcher dies, keep recording."""
+    def __init__(self, f):
+        self.f = f
+    def write(self, s):
+        try:
+            return self.f.write(s)
+        except (OSError, ValueError):
+            return len(s)
+    def flush(self):
+        try:
+            self.f.flush()
+        except (OSError, ValueError):
+            pass
+    def __getattr__(self, a):
+        return getattr(self.f, a)
+
+
+if args.voices_stdin:
+    sys.stdout = SafeOut(sys.stdout)
 out = Path(args.out)
 out.parent.mkdir(parents=True, exist_ok=True)
 STOP = out.parent / ".stop"
@@ -111,6 +136,37 @@ if not args.no_speaker and args.them_engine == "livecaptions":
     lc_stop = livecaptions.start(lambda ts, text: write_line(ts, "Them", text), os.getpid())
     print("Them side: Windows Live Captions" if lc_stop else "Live Captions unavailable; Them side uses Whisper")
 TRANSCRIBE = ("Me",) if lc_stop else LABELS  # sources Whisper transcribes
+# --- voice labels for [Them] lines; voiceprints stay in memory (speaker_id.py) ---
+voices = None
+if "Them" in TRANSCRIBE and not args.no_speaker and not args.no_speaker_id:
+    try:
+        seed = json.loads(sys.stdin.readline() or "{}") if args.voices_stdin else None
+        from speaker_id import Voices
+        voices = Voices(seed)
+        print(f"Speaker labels on ({len(voices.voices)} known voices)")
+    except Exception as e:  # labels are optional; never block the recording
+        print(f"Speaker labels off: {e!r}")
+
+
+def voice_tag(audio):
+    """'Them: Speaker A', or 'Them' when the piece matches no voice."""
+    global voices
+    try:
+        who, update = voices.label(audio)
+    except Exception as e:
+        print(f"Speaker labels off: {e!r}")
+        voices = None
+        return "Them"
+    if update and args.voices_stdin:
+        with write_lock:  # one write call, so a line from the other thread cannot split it
+            sys.stdout.write("VOICE " + json.dumps(update) + "\n")
+    if who and voices.reset:
+        voices.reset = False
+        with write_lock:
+            with out.open("a", encoding="utf-8") as f:
+                f.write(f"> Speaker labels reset at {datetime.now():%H:%M:%S} (earlier voices were lost); "
+                        f"new labels start at {who}.\n")
+    return f"Them: {who}" if who else "Them"
 # --- speaker loopback (WASAPI), for Whisper or for --save-audio ---
 pa = None
 loop_stream = None
@@ -203,7 +259,8 @@ def transcriber(label):
             print(f"transcribe failed for {label} chunk, skipped: {e!r}")
             continue
         if text:
-            write_line(ts, label, text)
+            # ponytail: a merged backlog piece gets one label even if two people spoke in it.
+            write_line(ts, voice_tag(audio) if label == "Them" and voices else label, text)
             # Lag from the end of speech to the line being written, split into waiting and Whisper time.
             print(f"[latency] {label} wait={started - ended:.1f}s asr={time.time() - started:.1f}s "
                   f"audio={len(audio) / RATE:.1f}s")

@@ -44,7 +44,9 @@ A fourth agent you chat with in Kiro, during a meeting or after it. Nothing runs
 | `follow-up email` | A short draft with summary, decisions and action items; `[date]` where nothing was said |
 | any question | An answer from the meeting. If the meeting does not answer, it says so |
 
-**Speaker names.** No speech-to-text here names speakers (Meeting Hub tags lines by hand for the same reason), so you tell the agent. It writes `notes/<t>.speakers.md`, and the Q&A and minutes agents then show names instead of `[Them]`, and the minutes list the attendees.
+**Voice labels.** The recorder tells voices on the other side apart and tags their lines `[Them: Speaker A]`, `[Them: Speaker B]` and so on (`speaker_id.py`, sherpa-onnx with the CAM++ zh/en model in `~/.cache/sherpa-onnx`, about 64 MB more memory). Voiceprints live only in memory: the recorder keeps them while it runs, and the watcher keeps them across a recorder restart in the same call, so Speaker A stays Speaker A. The watcher forgets them when you press Stop or the call ends. Nothing about a voice is written to disk. If the watcher itself restarts mid-call, new labels continue the letters (D, E...) and the transcript notes the reset. Turn it off with `--no-speaker-id`. Checks: `python test_speaker_id.py` (TTS voices, 1 minute) and `python test_voices_e2e.py` (plays voices through the speakers, crash and restart, about 3 minutes).
+
+**Speaker names.** The recorder never knows names, so you tell the agent, for example "Speaker A is Ran". It writes `notes/<t>.speakers.md`, and the Q&A and minutes agents then show names instead of `[Them]`, and the minutes list the attendees.
 - `Them is Sam` for a one-to-one call.
 - `09:02 to 09:10 was Jo`, `从 10:05 开始是王丽` for a group call.
 - `attendees: Sam, Jo` saves the attendee list.
@@ -219,7 +221,7 @@ Stop it with Ctrl+C, or by creating `notes/.stop`.
 
 - **Use a headset.** With open speakers, the microphone also hears the speakers and lines get duplicated.
 - **Default device only.** Speaker capture uses whichever device is your Windows default output when recording starts. If the call plays through a different device, the other side is not recorded. Set the device first.
-- **Lines are tagged.** `[Me]` is your microphone. `[Them]` is the speaker output, such as the other side of a call. It does not identify individual speakers.
+- **Lines are tagged.** `[Me]` is your microphone. `[Them]` is the speaker output, such as the other side of a call. `[Them: Speaker A]` means the recorder recognised that voice (see Voice labels).
 - **Captions.** Both `[Me]` and `[Them]` lines reach the transcript about 3 to 6 seconds after that side pauses. Windows Live Captions, if you turn it on, only shows captions on screen. When the CPU is busy, Whisper merges waiting phrases into one call, so it catches up instead of falling further behind.
 - **Live Q&A has two speeds.** New questions show within about 5 seconds under "Possible questions (spotted just now, not checked yet)". These come from keyword spotting (English and Mandarin, from `live_items.py`), so expect some misses and some chatter. The agent's pass then checks them, drops false ones, and adds the answers. Run `python test_live_qa.py` to check the window logic. Each Q&A pass runs a Kiro agent and takes about 35 to 50 seconds, so a question shows up about 40 to 90 seconds after it is asked. The watcher runs these passes with `meeting-team-runner` (no MCP servers, file tools only), which skips loading your MCP servers. If that fails, it falls back to the default `kiro-cli` setup on its own. A run that has not finished after 2.5 minutes (5 for the final pass and minutes) is stopped, so one stuck run cannot block the rest.
 - **The Live Q&A window keeps your place.** It follows new text while you are at the bottom. If you scroll up to read, it stays on the same line when an update arrives, and a selection survives updates that change nothing.

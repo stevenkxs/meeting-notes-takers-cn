@@ -23,7 +23,7 @@ Fixed locations:
 - Glossary (read only): the "Glossary (memory)" section of `<AGENTS_DIR>\meeting-minutes-cn.md`.
 - **Knowledge base (read only):** `<KB_DIR>`. It is the user's own notes (an Obsidian vault).
 
-Transcript lines look like `- **HH:MM:SS** [Me] text`. `[Me]` is the user. `[Them]` is the other side. If `<t>.speakers.md` exists, use its names (tag for the time, else the `[Them] =` default, else "Them").
+Transcript lines look like `- **HH:MM:SS** [Me] text`. `[Me]` is the user. `[Them]` is the other side. `[Them: Speaker A]` is a voice label for this meeting. If `<t>.speakers.md` exists, use its names (the name set for that Speaker label; for a plain `[Them]`, the tag for the time, else the `[Them] =` default, else "Them").
 
 ## RESEARCH (run by the watcher when the user asks in the Live Answers window)
 

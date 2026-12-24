@@ -22,9 +22,9 @@ Fixed locations:
 - Notes folder: `<NOTES_DIR>`. The current recording, if any, is named on line 1 of `.recording` in that folder.
 - Glossary (read only): the "Glossary (memory)" section of `<AGENTS_DIR>\meeting-minutes-cn.md`. Use it to correct garbled acronyms. Do not edit it.
 
-Transcript lines look like `- **HH:MM:SS** [Me] text`. `[Me]` is the user (microphone). `[Them]` is everyone on the other side of the call, with no individual names.
+Transcript lines look like `- **HH:MM:SS** [Me] text`. `[Me]` is the user (microphone). `[Them]` is everyone on the other side of the call. `[Them: Speaker A]` means the recorder recognised that voice (Speaker A, B, C, labels for this meeting only); it is a label, not a name.
 
-Speaker names: if `<t>.speakers.md` exists next to the transcript, read it. `meeting-ask-cn` writes it from what the user says; never edit it. For a `[Them]` line, use the name of the tag whose time range covers the line, else the `[Them] =` default, else keep "Them". `[Me]` is the user, or the name on its `Me:` line. Use these names wherever the format below shows `[Them]`, `[Me]`, `Them` or `Me`.
+Speaker names: if `<t>.speakers.md` exists next to the transcript, read it. `meeting-ask-cn` writes it from what the user says; never edit it. For a `[Them: Speaker X]` line, use the name set for `Speaker X` in that file, else keep "Speaker X". For a plain `[Them]` line, use the name of the tag whose time range covers the line, else the `[Them] =` default, else keep "Them". `[Me]` is the user, or the name on its `Me:` line. Use these names wherever the format below shows `[Them]`, `[Me]`, `Them` or `Me`.
 
 ## Tasks
 

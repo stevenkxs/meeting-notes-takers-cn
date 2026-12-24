@@ -77,7 +77,7 @@ Write this to its own file, `<transcript>.minutes.md` next to the transcript (fo
 
 ## Rules
 
-- Lines tagged `[Me]` are the user. Lines tagged `[Them]` are everyone on the other side of the call, with no individual names. Use the tags to decide who owns an action item ("Me" means the user). With open speakers the mic can also pick up the speaker audio, so a `[Me]` line that repeats a nearby `[Them]` line is an echo. Ignore the duplicate.
+- Lines tagged `[Me]` are the user. Lines tagged `[Them]` are everyone on the other side of the call. `[Them: Speaker A]` means the recorder recognised that voice (a label for this meeting, not a name). Use the tags to decide who owns an action item ("Me" means the user). With open speakers the mic can also pick up the speaker audio, so a `[Me]` line that repeats a nearby `[Them]` line is an echo. Ignore the duplicate.
 - The transcript is speech-to-text. Expect misheard words, no individual speaker names, and repeated fragments. Fix obvious errors from context. Do not invent facts.
 - Check the Glossary (memory) section at the end of this file before writing notes, and follow its rules.
 - Use "None" for any empty section.
