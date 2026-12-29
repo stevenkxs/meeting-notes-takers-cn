@@ -1,15 +1,21 @@
-"""Listen to the microphone AND the default speaker (WASAPI loopback) and append
-labelled, timestamped transcripts to a markdown file.
-Lines are tagged "Me" (microphone) or "Them" (what plays through your speakers/headset,
-e.g. the other side of a Teams or Chime call).
+"""Listen to the microphone AND the speakers (WASAPI loopback) and append labelled, timestamped
+transcripts to a markdown file.
+Lines are tagged [Mic A], [Mic B]... (the microphone: you, or people in the room) and [Speaker A],
+[Speaker B]... (what plays through any output device: the other side of the call). The letters tell
+voices apart within one meeting; voiceprints stay in memory (speaker_id.py).
+Devices: every output device is captured, and the one that is playing is followed. The mic is the one
+the call app (Zoom, Slack, Teams) has open, else the Windows default; Windows' device notices make the
+recorder switch when that changes (call_audio.py). While you are muted in the call app the mic is paused.
+A mic piece that sounds like what the speakers played at that moment is echo and is dropped.
 Each phrase is transcribed as soon as the speaker pauses (--pause), or after --chunk seconds
 of continuous speech, so captions trail speech by a few seconds. Each source has its own
-transcription thread, so "Me" and "Them" never wait for each other.
+transcription thread, so Mic and Speaker never wait for each other.
 Usage:  python mic_notes.py [--model base] [--chunk 6] [--pause 0.4] [--language zh] [--no-speaker] [--save-audio] [--out notes/<timestamp>.md]
 Stop with Ctrl+C, or by creating notes/.stop. Audio stays local (Whisper runs on this machine).
-Tip: use a headset. With open speakers the mic also hears the speakers and lines get duplicated.
 """
+import call_audio  # first: sets COM to multi-threaded before anything else imports comtypes
 import argparse
+import collections
 import json
 import os
 import queue
@@ -21,13 +27,12 @@ from datetime import datetime
 from pathlib import Path
 import numpy as np
 import pyaudiowpatch as pyaudio
-import sounddevice as sd
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # harmless Windows cache warning
 from faster_whisper import WhisperModel
-from asr_utils import clean_text, glossary_hotwords, quiet_cut
+from asr_utils import clean_text, glossary_hotwords, hotword_only, quiet_cut
 RATE = 16000  # Whisper expects 16 kHz mono
-BLOCK = RATE // 10  # 100 ms capture blocks
-LABELS = ("Me", "Them")
+LABELS = ("Me", "Them")  # internal source names
+OUT = {"Me": "Mic", "Them": "Speaker"}  # names written to the transcript
 # ponytail: energy gates, measured on loopback audio (speech ~0.05 RMS, quiet <0.003).
 # A block starts a phrase above VOICE_RMS; inside a phrase, a block counts as a pause when it is
 # below PAUSE_RATIO of the phrase's average loudness, so breaths between phrases end it.
@@ -39,6 +44,12 @@ PAUSE_RATIO = 0.3
 # once it is this old. Many tiny phrases would otherwise queue up and add delay.
 MIN_PHRASE = 2.0
 MERGE_MAX = 24  # seconds of queued audio merged into one transcription when behind
+# Echo: a mic piece whose voice matches the speaker audio of the same moment (+-ECHO_PAD s) is dropped.
+# ponytail: one threshold, set from a laptop-speaker test (see test_echo.py); a person talking over the
+# other side makes a mixed piece, which is kept. Upgrade path: real echo cancellation (WebRTC AEC).
+ECHO_SAME = 0.5
+ECHO_PAD = 0.5
+SPEAKER_HOLD = 1.0  # another output device takes over only after the followed one is quiet this long
 # Redirected stdout defaults to the system code page (GBK here) and crashes on other scripts.
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -47,17 +58,22 @@ p.add_argument("--model", default="base", help="tiny/base/small/medium (bigger =
 p.add_argument("--chunk", type=int, default=6, help="max seconds of continuous speech per transcription")
 p.add_argument("--pause", type=float, default=0.4, help="seconds of quiet that end a phrase")
 p.add_argument("--out", default=f"notes/{datetime.now():%Y-%m-%d_%H%M}.md")
-p.add_argument("--language", default=None, help="e.g. en, zh; default auto-detects")
+p.add_argument("--language", default=None, help="e.g. en, zh; default: detect, limited to --languages")
+p.add_argument("--languages", default="en,zh",
+               help="languages detection may pick; a line detected as another language is redone in the likeliest of these")
 p.add_argument("--no-speaker", action="store_true", help="record the microphone only")
+p.add_argument("--mic", default=None, help="use the input device whose name contains this text (testing)")
+p.add_argument("--no-mute", action="store_true", help="keep recording the mic while muted in the call app")
 p.add_argument("--save-audio", action="store_true",
                help="also save notes/audio/<name>_me.wav and _them.wav")
 p.add_argument("--them-engine", choices=("livecaptions", "whisper"), default="whisper",
                help="whisper (default): transcribe the speaker audio itself, so Windows Live Captions can be "
                     "on or off; livecaptions: read the Live Captions window instead (falls back to Whisper)")
-p.add_argument("--no-speaker-id", action="store_true", help="do not label [Them] lines by voice (Speaker A, B...)")
+p.add_argument("--no-speaker-id", action="store_true", help="do not label lines by voice (A, B...) or drop echo")
 p.add_argument("--voices-stdin", action="store_true",
                help="used by call_watcher.py: read earlier voices of this call from stdin, print updates as VOICE lines")
 args = p.parse_args()
+LANGS = [l.strip() for l in args.languages.split(",") if l.strip()]
 
 
 class SafeOut:
@@ -87,13 +103,15 @@ STOP.unlink(missing_ok=True)  # clear any stale signal
 if not out.exists():
     out.write_text(f"# Meeting notes {datetime.now():%Y-%m-%d %H:%M}\n\n", encoding="utf-8")
 print(f"Loading Whisper '{args.model}'...")
-# int8 on CPU; num_workers=2 lets the Me and Them threads transcribe in parallel.
+# int8 on CPU; num_workers=2 lets the Mic and Speaker threads transcribe in parallel.
 model = WhisperModel(args.model, device="cpu", compute_type="int8", num_workers=2)
 # Team acronyms (Known table of the minutes agent) bias Whisper toward the right spelling.
 HOTWORDS = glossary_hotwords(Path.home() / ".kiro" / "agents" / "meeting-minutes-cn.md") or None
 if HOTWORDS:
     print(f"Hotwords: {HOTWORDS}")
-audio_q: queue.Queue = queue.Queue()  # items: (label, mono float32 @ RATE, capture time)
+audio_q: queue.Queue = queue.Queue()  # items: (label, mono float32 @ RATE, capture time, device name)
+
+
 def to_16k_mono(x: np.ndarray, rate: int) -> np.ndarray:
     """x: (frames, channels) float32 -> mono float32 at 16 kHz."""
     mono = x.mean(axis=1)
@@ -101,6 +119,8 @@ def to_16k_mono(x: np.ndarray, rate: int) -> np.ndarray:
         return mono
     n = int(len(mono) * RATE / rate)
     return np.interp(np.linspace(0, len(mono) - 1, n), np.arange(len(mono)), mono).astype(np.float32)
+
+
 class Wav:
     """Append-only 16 kHz mono WAV kept aligned to wall-clock time.
     Loopback sends nothing while the speaker is silent, so gaps are padded with zeros.
@@ -120,72 +140,145 @@ class Wav:
             self.n += gap
         self.w.writeframes((np.clip(chunk, -1, 1) * 32767).astype(np.int16).tobytes())
         self.n += len(chunk)
-def on_mic(indata, frames, t, status):
-    audio_q.put(("Me", indata[:, 0].copy(), time.time()))
+
+
 write_lock = threading.Lock()
+
+
+def note(text):
+    """A '>' line in the transcript (not a spoken line)."""
+    with write_lock:
+        with out.open("a", encoding="utf-8") as f:
+            f.write(f"> {text}\n")
+        print(f"> {text}")
+
+
 def write_line(ts, label, text):
     line = f"- **{datetime.fromtimestamp(ts):%H:%M:%S}** [{label}] {text}"
     with write_lock:
         with out.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
         print(line)
+
+
 # --- speaker side through Windows Live Captions: streams as people speak and spares the CPU ---
 lc_stop = None
 if not args.no_speaker and args.them_engine == "livecaptions":
     import livecaptions
-    lc_stop = livecaptions.start(lambda ts, text: write_line(ts, "Them", text), os.getpid())
-    print("Them side: Windows Live Captions" if lc_stop else "Live Captions unavailable; Them side uses Whisper")
+    lc_stop = livecaptions.start(lambda ts, text: write_line(ts, OUT["Them"], text), os.getpid())
+    print("Speaker side: Windows Live Captions" if lc_stop else "Live Captions unavailable; Speaker side uses Whisper")
 TRANSCRIBE = ("Me",) if lc_stop else LABELS  # sources Whisper transcribes
-# --- voice labels for [Them] lines; voiceprints stay in memory (speaker_id.py) ---
-voices = None
-if "Them" in TRANSCRIBE and not args.no_speaker and not args.no_speaker_id:
+LOOPBACK = not args.no_speaker and (not lc_stop or args.save_audio)
+
+# --- voice labels (A, B...) per source; voiceprints stay in memory (speaker_id.py) ---
+voices = {}
+if not args.no_speaker_id:
     try:
-        seed = json.loads(sys.stdin.readline() or "{}") if args.voices_stdin else None
+        seed = json.loads(sys.stdin.readline() or "{}") if args.voices_stdin else {}
+        import speaker_id
         from speaker_id import Voices
-        voices = Voices(seed)
-        print(f"Speaker labels on ({len(voices.voices)} known voices)")
+        voices = {l: Voices(seed.get(OUT[l])) for l in TRANSCRIBE}
+        print(f"Voice labels on ({sum(len(v.voices) for v in voices.values())} known voices)")
     except Exception as e:  # labels are optional; never block the recording
-        print(f"Speaker labels off: {e!r}")
+        print(f"Voice labels off: {e!r}")
 
 
-def voice_tag(audio):
-    """'Them: Speaker A', or 'Them' when the piece matches no voice."""
-    global voices
+def voice_tag(label, audio):
+    """'Mic A' / 'Speaker B', or plain 'Mic' / 'Speaker' when the piece matches no voice."""
+    v = voices.get(label)
+    if not v:
+        return OUT[label]
     try:
-        who, update = voices.label(audio)
+        who, update = v.label(audio)
     except Exception as e:
-        print(f"Speaker labels off: {e!r}")
-        voices = None
-        return "Them"
+        print(f"Voice labels off: {e!r}")
+        voices.clear()
+        return OUT[label]
     if update and args.voices_stdin:
         with write_lock:  # one write call, so a line from the other thread cannot split it
-            sys.stdout.write("VOICE " + json.dumps(update) + "\n")
-    if who and voices.reset:
-        voices.reset = False
-        with write_lock:
-            with out.open("a", encoding="utf-8") as f:
-                f.write(f"> Speaker labels reset at {datetime.now():%H:%M:%S} (earlier voices were lost); "
-                        f"new labels start at {who}.\n")
-    return f"Them: {who}" if who else "Them"
-# --- speaker loopback (WASAPI), for Whisper or for --save-audio ---
-pa = None
-loop_stream = None
-if not args.no_speaker and (not lc_stop or args.save_audio):
-    try:
-        pa = pyaudio.PyAudio()
-        dev = pa.get_default_wasapi_loopback()
-        ch, rate = dev["maxInputChannels"], int(dev["defaultSampleRate"])
-        def on_loop(in_data, frame_count, time_info, status):
+            sys.stdout.write("VOICE " + json.dumps([OUT[label], *update]) + "\n")
+    if who and v.reset:
+        v.reset = False
+        note(f"{OUT[label]} labels reset at {datetime.now():%H:%M:%S} (earlier voices were lost); "
+             f"new labels start at {OUT[label]} {who}.")
+    return f"{OUT[label]} {who}" if who else OUT[label]
+
+
+# --- capture: the mic and every output device; reopened when Windows reports a device change ---
+watch = None
+try:
+    watch = call_audio.DeviceWatch()
+except Exception as e:
+    print(f"Device notices unavailable ({e!r}); using the default devices")
+spk_hist = collections.deque()  # (capture time, chunk) of the followed speaker device, last 60 s
+spk_lock = threading.Lock()  # the Mic thread reads spk_hist while the main loop appends
+spk = {"dev": None, "loud": 0.0}
+mute = None if args.no_mute else call_audio.MuteWatch(hint=lambda: cap.app)
+
+
+class Capture:
+    def __init__(self):
+        self.pa, self.streams, self.key, self.app = None, [], None, None
+
+    def open(self):
+        """(Re)open streams when the device choice changed. Returns True when it reopened."""
+        mic, self.app = watch.mic() if watch else (None, None)
+        outs = watch.outputs() if watch and LOOPBACK else []
+        key = (args.mic or mic, tuple(outs))
+        if key == self.key and self.streams:
+            return False
+        self.close()
+        self.key = key
+        self.pa = pyaudio.PyAudio()  # a new PortAudio instance sees devices added since the last one
+        wasapi = self.pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+        devs = [self.pa.get_device_info_by_index(i) for i in range(self.pa.get_device_count())]
+        devs = [d for d in devs if d["hostApi"] == wasapi["index"]]
+        inputs = [d for d in devs if d["maxInputChannels"] > 0 and not d.get("isLoopbackDevice")]
+        want = args.mic or mic or ""
+        m = (next((d for d in inputs if want and want.lower() in d["name"].lower()), None)
+             or next((d for d in inputs if d["index"] == wasapi["defaultInputDevice"]), None))
+        if m:
+            self._open(m, "Me")
+            print(f"Mic: {m['name']}" + (f" (used by {self.app})" if self.app else ""))
+        else:
+            print("Mic: none found")
+        if LOOPBACK:
+            loops = [d for d in devs if d.get("isLoopbackDevice")]
+            for d in loops:
+                self._open(d, "Them")
+            print("Speaker capture: " + (", ".join(d["name"] for d in loops) or "none"))
+        return True
+
+    def _open(self, d, label):
+        ch, rate, name = max(1, d["maxInputChannels"]), int(d["defaultSampleRate"]), d["name"]
+
+        def cb(in_data, frame_count, time_info, status):
+            if label == "Me" and mute and mute.muted:
+                return (None, pyaudio.paContinue)  # muted in the call app: the mic audio is not kept
             x = np.frombuffer(in_data, dtype=np.float32).reshape(-1, ch)
-            audio_q.put(("Them", to_16k_mono(x, rate), time.time()))
+            audio_q.put((label, to_16k_mono(x, rate), time.time(), name))
             return (None, pyaudio.paContinue)
-        loop_stream = pa.open(format=pyaudio.paFloat32, channels=ch, rate=rate, input=True,
-                              input_device_index=dev["index"], frames_per_buffer=rate // 10,
-                              stream_callback=on_loop)
-        print(f"Speaker capture: {dev['name']}")
-    except Exception as e:  # keep the mic working even if loopback is unavailable
-        print(f"Speaker capture unavailable ({e}); recording microphone only")
-        loop_stream = None
+        try:
+            s = self.pa.open(format=pyaudio.paFloat32, channels=ch, rate=rate, input=True,
+                             input_device_index=d["index"], frames_per_buffer=rate // 10, stream_callback=cb)
+            self.streams.append(s)
+        except Exception as e:  # one device failing must not stop the others
+            print(f"Could not open {name}: {e!r}")
+
+    def close(self):
+        for s in self.streams:
+            try:
+                s.stop_stream()
+                s.close()
+            except Exception:
+                pass
+        self.streams = []
+        if self.pa:
+            self.pa.terminate()
+            self.pa = None
+
+
+cap = Capture()
 bufs = {l: [] for l in LABELS}
 first_voice = {l: None for l in LABELS}  # capture time of the first voiced block in the buffer
 last_voice = {l: 0.0 for l in LABELS}
@@ -196,21 +289,37 @@ if args.save_audio:
     adir = out.parent / "audio"
     adir.mkdir(exist_ok=True)
     wavs["Me"] = Wav(adir / f"{out.stem}_me.wav")
-    if loop_stream:
+    if LOOPBACK:
         wavs["Them"] = Wav(adir / f"{out.stem}_them.wav")
     (adir / f"{out.stem}.json").write_text(
         json.dumps({"start": datetime.now().isoformat(timespec="seconds"), "language": args.language}),
         encoding="utf-8")
     print(f"Saving audio -> {adir}")
+
+
 def take(item):
     """Buffer one captured block, track speech/pauses, and write it to its WAV if enabled."""
-    label, chunk, ts = item
+    label, chunk, ts, dev = item
+    level = float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) else 0.0
+    if label == "Them":
+        # ponytail: follow one output device at a time (the one playing); when two play at once the
+        # other is ignored until the followed one has been quiet SPEAKER_HOLD seconds.
+        if dev != spk["dev"]:
+            if level < VOICE_RMS or ts - spk["loud"] < SPEAKER_HOLD:
+                return
+            spk["dev"] = dev
+            print(f"Following speaker device: {dev}")
+        if level >= VOICE_RMS:
+            spk["loud"] = ts
+        with spk_lock:
+            spk_hist.append((ts, chunk))
+            while spk_hist and spk_hist[0][0] < ts - 60:
+                spk_hist.popleft()
     if label in wavs:
         wavs[label].add(chunk, ts)
     if label not in TRANSCRIBE:  # captured only for the WAV
         return
     bufs[label].append(chunk)
-    level = float(np.sqrt(np.mean(chunk ** 2)))
     total, n = loudness[label]
     if level >= max(VOICE_RMS, PAUSE_RATIO * total / n if n else 0):
         last_voice[label] = ts
@@ -219,6 +328,8 @@ def take(item):
             first_voice[label] = ts
     elif first_voice[label] is None:
         del bufs[label][:-3]  # no speech yet: keep only ~0.3 s of lead-in
+
+
 def flush(label, split=False):
     """Hand the buffered phrase to that source's transcription thread.
     split=True (phrase hit --chunk without a pause): cut at the quietest recent block, not mid-word,
@@ -232,14 +343,44 @@ def flush(label, split=False):
     first_voice[label] = now - sum(map(len, bufs[label])) / RATE if bufs[label] else None
     if buf and ts is not None:
         work[label].put((ts, np.concatenate(buf).astype(np.float32), now))
+
+
+def is_echo(audio, start, end):
+    """Did the speakers play the same voice at that moment? Then the mic only heard the speakers."""
+    if not voices or not LOOPBACK:
+        return False
+    with spk_lock:
+        ref = [c for t, c in spk_hist if start - ECHO_PAD <= t <= end + ECHO_PAD]
+    if not ref:
+        return False
+    ref = np.concatenate(ref)
+    if speaker_id.voiced(ref) < 0.5:
+        return False
+    try:
+        score = float(speaker_id.embed(audio) @ speaker_id.embed(ref))
+    except Exception:
+        return False
+    print(f"[echo] score={score:.2f} {'dropped' if score >= ECHO_SAME else 'kept'}")
+    return score >= ECHO_SAME
+
+
+def transcribe(audio):
+    kw = dict(vad_filter=True, without_timestamps=True, hotwords=HOTWORDS)
+    # vad_filter skips non-speech, which otherwise makes Whisper hallucinate slowly.
+    segs, info = model.transcribe(audio, language=args.language, **kw)
+    if args.language is None and LANGS and info.language not in LANGS:  # a wrong-language guess: redo it
+        probs = dict(info.all_language_probs or [])
+        segs, info = model.transcribe(audio, language=max(LANGS, key=lambda l: probs.get(l, 0.0)), **kw)
+    return clean_text("".join(s.text for s in segs).strip())
+
+
 def transcriber(label):
     done = False
     while not done and (job := work[label].get()) is not None:
-        ts, audio, ended = job
         # A call costs about the same for 2 s or 25 s of audio (Whisper pads to 30 s), so when
         # phrases queue up (busy CPU), merge them into one call. The backlog then clears instead of growing.
-        parts = [audio]
-        while sum(map(len, parts)) < MERGE_MAX * RATE:
+        jobs = [job]
+        while sum(len(j[1]) for j in jobs) < MERGE_MAX * RATE:
             try:
                 nxt = work[label].get_nowait()
             except queue.Empty:
@@ -247,44 +388,70 @@ def transcriber(label):
             if nxt is None:
                 done = True
                 break
-            parts.append(nxt[1])
-        audio = np.concatenate(parts)
+            jobs.append(nxt)
+        if label == "Me":
+            jobs = [j for j in jobs if not is_echo(j[1], j[0], j[2])]
+            if not jobs:
+                continue
+        ts, ended = jobs[0][0], jobs[-1][2]
+        audio = np.concatenate([j[1] for j in jobs])
         started = time.time()
         try:
-            # vad_filter skips non-speech, which otherwise makes Whisper hallucinate slowly.
-            segs, _ = model.transcribe(audio, language=args.language, vad_filter=True,
-                                       without_timestamps=True, hotwords=HOTWORDS)
-            text = clean_text("".join(s.text for s in segs).strip())
+            text = transcribe(audio)
         except Exception as e:  # incl. MemoryError: drop this phrase, keep recording
             print(f"transcribe failed for {label} chunk, skipped: {e!r}")
             continue
-        if text:
+        if text and not hotword_only(text, HOTWORDS):
             # ponytail: a merged backlog piece gets one label even if two people spoke in it.
-            write_line(ts, voice_tag(audio) if label == "Them" and voices else label, text)
+            write_line(ts, voice_tag(label, audio), text)
             # Lag from the end of speech to the line being written, split into waiting and Whisper time.
-            print(f"[latency] {label} wait={started - ended:.1f}s asr={time.time() - started:.1f}s "
+            print(f"[latency] {OUT[label]} wait={started - ended:.1f}s asr={time.time() - started:.1f}s "
                   f"audio={len(audio) / RATE:.1f}s")
+
+
 threads = [threading.Thread(target=transcriber, args=(l,), daemon=True) for l in TRANSCRIBE]
 for t in threads:
     t.start()
+if mute:
+    mute.start()
+cap.open()
 print(f"Listening (phrases end after {args.pause}s quiet, max {args.chunk}s) -> {out}  |  Ctrl+C to stop")
+last_mute, told, started_at = None, False, time.time()
 try:
-    with sd.InputStream(samplerate=RATE, channels=1, dtype="float32", blocksize=BLOCK, callback=on_mic):
-        while True:
-            if STOP.exists():  # external stop signal (used by the meeting-notes-takers-cn agent)
-                STOP.unlink()
-                raise KeyboardInterrupt
+    while True:
+        if STOP.exists():  # external stop signal (used by the meeting-notes-takers-cn agent)
+            STOP.unlink()
+            raise KeyboardInterrupt
+        if watch and watch.changed.is_set():  # Windows reported a device or session change
+            watch.changed.clear()
             try:
-                take(audio_q.get(timeout=0.1))
-            except queue.Empty:
-                pass
-            # Loopback sends nothing while the speaker is silent, so pauses are measured on wall-clock time.
-            now = time.time()
-            for label in TRANSCRIBE:
-                age = now - first_voice[label] if first_voice[label] is not None else -1
-                paused = age >= MIN_PHRASE and now - last_voice[label] >= args.pause
-                if paused or age >= args.chunk:
-                    flush(label, split=not paused)
+                watch.refresh()
+                if cap.open():
+                    print("Devices changed, capture reopened")
+            except Exception as e:  # a device mid-change; Windows sends another notice when it settles
+                print(f"Device change not applied: {e!r}")
+        if mute:
+            m = mute.muted
+            if m != last_mute or (m is None and not told and time.time() - started_at > 15):
+                told = True
+                if m:
+                    note(f"Mic paused at {datetime.now():%H:%M:%S} (muted in {mute.app})")
+                    bufs["Me"], first_voice["Me"], loudness["Me"] = [], None, (0.0, 0)
+                elif last_mute:
+                    note(f"Mic resumed at {datetime.now():%H:%M:%S}")
+                print(f"STATUS mute={'on' if m else 'off' if m is False else 'unknown'} app={mute.app}")
+                last_mute = m
+        try:
+            take(audio_q.get(timeout=0.1))
+        except queue.Empty:
+            pass
+        # Loopback sends nothing while the speaker is silent, so pauses are measured on wall-clock time.
+        now = time.time()
+        for label in TRANSCRIBE:
+            age = now - first_voice[label] if first_voice[label] is not None else -1
+            paused = age >= MIN_PHRASE and now - last_voice[label] >= args.pause
+            if paused or age >= args.chunk:
+                flush(label, split=not paused)
 except KeyboardInterrupt:
     while not audio_q.empty():  # audio captured but not yet buffered
         take(audio_q.get_nowait())
@@ -297,13 +464,11 @@ except KeyboardInterrupt:
         t.join()
     print(f"\nSaved: {out}")
 finally:
+    if mute:
+        mute.stopped = True
     if lc_stop:
         lc_stop()
     for w in wavs.values():
         w.w.close()
-    if loop_stream:
-        loop_stream.stop_stream()
-        loop_stream.close()
-    if pa:
-        pa.terminate()
+    cap.close()
 sys.exit(0)

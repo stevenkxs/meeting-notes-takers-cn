@@ -86,3 +86,10 @@ def glossary_hotwords(agent_file: Path, limit: int = 60) -> str:
             if cell and cell.lower() != "acronym" and not set(cell) <= set("-: "):
                 words.append(cell)
     return " ".join(words[:limit])
+
+
+def hotword_only(text: str, hotwords) -> bool:
+    """True when a line is only the hotword list read back (Whisper does this on silence, for example
+    'AP AR DICES OFA'). Three or more words, all of them hotwords."""
+    words = re.findall(r"[A-Za-z]+", text.upper())
+    return len(words) >= 3 and set(words) <= set((hotwords or "").upper().split())

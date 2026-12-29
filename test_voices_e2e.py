@@ -43,7 +43,7 @@ def wait_listening(log, timeout=90):
 
 
 def labels(t):
-    return re.findall(r"\[Them: (Speaker [A-Z])\] (.+)", t.read_text(encoding="utf-8"))
+    return re.findall(r"\[(Speaker [A-Z])\] (.+)", t.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
@@ -65,7 +65,7 @@ if __name__ == "__main__":
         time.sleep(1)
         l1 = labels(out1)
         print("first recording:", l1)
-        known = set(w.VOICES.voices)
+        known = set(w.VOICES.voices["Speaker"])
         assert len(known) >= 2, known
 
         w.REC.unlink(missing_ok=True)
@@ -90,7 +90,7 @@ if __name__ == "__main__":
             assert who == first["Zira" if "budget" in text.lower() else "David"], (first, l2)
         assert len(l2) >= 2, l2
         time.sleep(2)
-        assert not w.VOICES.voices, "voices kept after Stop"
+        assert not any(w.VOICES.voices.values()), "voices kept after Stop"
         # nothing on disk may hold a voiceprint
         for f in tmp.rglob("*"):
             if f.is_file() and f.suffix in (".txt", ".md", ".json", ""):

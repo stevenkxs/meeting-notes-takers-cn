@@ -171,22 +171,31 @@ def pid_alive(pid):
 class CallVoices:
     """Voiceprints of the current call, in this process's memory only (never written to disk).
     The recorder prints each update as a VOICE line; a recorder started again in the same call gets
-    them back on stdin, so Speaker A stays Speaker A. forget() runs when the call ends or Stop is pressed."""
+    them back on stdin, so Speaker A stays Speaker A. forget() runs when the call ends or Stop is pressed.
+    Also keeps the recorder's STATUS (mute) and device lines for the recording window and the log."""
+    SOURCES = ("Mic", "Speaker")
+
     def __init__(self):
         self.forget()
 
     def forget(self):
         # gen changes, so a recorder still flushing after Stop cannot add its voices back
-        self.voices, self.next, self.files, self.gen = {}, 0, [], getattr(self, "gen", 0) + 1
+        self.voices = {s: {} for s in self.SOURCES}
+        self.next = {s: 0 for s in self.SOURCES}
+        self.files, self.gen, self.status = [], getattr(self, "gen", 0) + 1, ""
 
     def seed(self):
-        used = [0]  # highest label in this call's transcripts, in case voices were lost (watcher restart)
-        for f in self.files:
-            try:
-                used += [ord(c) - 64 for c in re.findall(r"\[Them: Speaker ([A-Z])\]", f.read_text(encoding="utf-8"))]
-            except OSError:
-                pass
-        return {"voices": dict(self.voices), "next": max(self.next, *used)}
+        out = {}
+        for src in self.SOURCES:
+            used = [0]  # highest letter in this call's transcripts, in case voices were lost (watcher restart)
+            pat = r"\[(?:Them: Speaker|Speaker) ([A-Z])\]" if src == "Speaker" else r"\[Mic ([A-Z])\]"
+            for f in self.files:
+                try:
+                    used += [ord(c) - 64 for c in re.findall(pat, f.read_text(encoding="utf-8"))]
+                except OSError:
+                    pass
+            out[src] = {"voices": dict(self.voices[src]), "next": max(self.next[src], *used)}
+        return out
 
     def pump(self, pipe, gen):
         """Thread: keep VOICE lines in memory, copy every other line to .log.txt as before."""
@@ -197,12 +206,17 @@ class CallVoices:
                 try:
                     if gen != self.gen:
                         raise ValueError("recording already forgotten")
-                    label, vec, n = json.loads(line[i + 6:])
-                    self.voices[label] = (vec, n)
-                    self.next = max(self.next, ord(label[-1]) - 64 if len(label) == 9 else int(label.split()[-1]))
-                except (ValueError, TypeError):
+                    src, label, vec, n = json.loads(line[i + 6:])
+                    self.voices[src][label] = (vec, n)
+                    self.next[src] = max(self.next[src], ord(label) - 64 if label.isalpha() else int(label))
+                except (ValueError, TypeError, KeyError):
                     pass
                 line = line[:i] + "\n" if i else ""
+            if line.startswith("STATUS ") and gen == self.gen:
+                self.status = line[7:].strip()
+            elif line.startswith(("Mic: ", "Speaker capture: ", "Following speaker device: ", "Devices changed",
+                                  "Device change not applied", "Device notices unavailable")):
+                log("recorder " + line.strip())  # kept, so a missing side can be traced later
             if line.strip():
                 try:
                     with (NOTES / ".log.txt").open("a", encoding="utf-8") as lo:
@@ -670,14 +684,26 @@ class Watcher:
         w = self.recwin = tk.Toplevel(self.root, bg="#161D26")
         w.title("Meeting notes")
         w.attributes("-topmost", True)
-        w.geometry(f"300x110+{w.winfo_screenwidth() - 320}+40")
-        tk.Label(w, text="Recording this call", fg="#FFFFFF", bg="#161D26", font=("Segoe UI", 12)).pack(padx=16, pady=(14, 4), anchor="w")
+        w.geometry(f"300x130+{w.winfo_screenwidth() - 320}+40")
+        tk.Label(w, text="Recording this call", fg="#FFFFFF", bg="#161D26", font=("Segoe UI", 12)).pack(padx=16, pady=(14, 0), anchor="w")
+        self.rec_status = tk.Label(w, text="", fg="#C0C6CE", bg="#161D26", font=("Segoe UI", 9))
+        self.rec_status.pack(padx=16, anchor="w")
         row = tk.Frame(w, bg="#161D26")
         row.pack(pady=8)
         tk.Button(row, text="Stop", width=10, command=self.stop_now).pack(side="left", padx=4)
         if ANSWER_AGENT.exists():  # brings back the Live Answers window after it was closed
             tk.Button(row, text="Ask", width=10, command=self.team.research.reopen).pack(side="left", padx=4)
         w.protocol("WM_DELETE_WINDOW", lambda: None)  # only Stop ends it, so a stray close does not hide the button
+
+    def show_status(self):
+        """'Mic paused (muted in Zoom)' or 'Mute not detected' under the title of the recording window."""
+        if not getattr(self, "recwin", None):
+            return
+        st = dict(kv.split("=", 1) for kv in VOICES.status.split() if "=" in kv)
+        app = st.get("app") if st.get("app") not in (None, "None") else "the call app"
+        text = {"on": f"Mic paused (muted in {app})", "unknown": "Mute not detected"}.get(st.get("mute"), "")
+        if self.rec_status.cget("text") != text:
+            self.rec_status.config(text=text)
 
     def stop_now(self):
         if self.state == "recording":
@@ -700,7 +726,7 @@ class Watcher:
         self.state, self.out, self.proc = "idle", None, None
 
     def tick(self):
-        for part in (self.step, self.team.step):
+        for part in (self.step, self.team.step, self.show_status):
             try:
                 part()
             except Exception as e:  # never let one bad poll kill the watcher
@@ -714,7 +740,7 @@ class Watcher:
         elif self.free_since is None:
             self.free_since = now
         call_over = not app and now - self.free_since >= END_GRACE
-        if call_over and self.state in ("idle", "declined", "asking") and (VOICES.voices or VOICES.files):
+        if call_over and self.state in ("idle", "declined", "asking") and (any(VOICES.voices.values()) or VOICES.files):
             VOICES.forget()  # the call ended: drop its voiceprints
             log("call ended, voice labels forgotten")
 

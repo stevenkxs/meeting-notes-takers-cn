@@ -41,5 +41,5 @@ if __name__ == "__main__":
     seed = {"voices": {l: (v.tolist(), n) for l, (v, n) in vs.voices.items()}, "next": vs.next}
     assert Voices(seed).label(clips[0][1])[0] == next(iter(got["David"]))
     lost = Voices({"next": vs.next})
-    assert lost.reset and lost.label(clips[0][1])[0] == "Speaker D"
+    assert lost.reset and lost.label(clips[0][1])[0] == "D"
     print("ok")

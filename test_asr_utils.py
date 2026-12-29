@@ -21,4 +21,10 @@ f = Path(tempfile.mkdtemp()) / "a.md"
 f.write_text("### Known\n\n| Acronym | Meaning |\n|---|---|\n| AP | Accounts Payable |\n| OFA | x |\n\n### To confirm\n| ZZZ | y |\n", encoding="utf-8")
 assert glossary_hotwords(f) == "AP OFA"
 assert glossary_hotwords(f.with_name("missing.md")) == ""
+
+from asr_utils import hotword_only
+HW = "AP AR DICES OFA Quick ORT Planview TRD"
+assert hotword_only("AP AR DICES OFA", HW) and hotword_only("AP AR DICES OFA Quick ORT Planview TRD", HW)
+assert not hotword_only("OFA.", HW)  # a one-word answer can be real
+assert not hotword_only("The AP and AR teams", HW)
 print("asr_utils OK")

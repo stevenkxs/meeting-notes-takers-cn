@@ -18,5 +18,7 @@ actions, questions = extract(t)
 assert actions == ["10:00:09 [Me] I'll check with the vendor tomorrow."], actions
 assert questions == ["10:00:01 [Them] What is the launch date?"], questions  # echo dropped
 _, q = extract("- **10:00:01** [Them: Speaker B] Who owns the vendor review?\n")
-assert q == ["10:00:01 [Them: Speaker B] Who owns the vendor review?"], q  # voice label kept
+assert q == ["10:00:01 [Them: Speaker B] Who owns the vendor review?"], q  # older voice label kept
+_, q = extract("- **10:00:01** [Speaker B] Who owns the vendor review?\n- **10:00:05** [Mic] Is it Q3?\n")
+assert q == ["10:00:01 [Speaker B] Who owns the vendor review?", "10:00:05 [Mic] Is it Q3?"], q
 print("ok")
