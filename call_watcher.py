@@ -50,6 +50,7 @@ APPS = {"teams": "Teams", "zoom": "Zoom", "slack": "Slack"}
 POLL_MS = 3000
 END_GRACE = 15  # seconds the mic must stay free before the call counts as ended (used before recording starts)
 REC_GRACE = 900  # while recording, only a call gone this long stops it on its own; the Stop button is the normal way
+RETRY_WAIT = 30  # seconds between recorder restarts once it has stopped more than 3 times in 2 minutes
 ASK_TIMEOUT = 120  # an unanswered prompt means "do not record"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 PYTHON = Path(sys.executable).with_name("python.exe")  # console python for the recorder (logs to files)
@@ -228,9 +229,10 @@ class CallVoices:
 VOICES = CallVoices()
 
 
-def start_recording():
-    """Same launch as the agent's START command, plus voice labels carried across recorder restarts."""
-    out = NOTES / f"{datetime.now():%Y-%m-%d_%H%M}.md"
+def start_recording(out=None):
+    """Same launch as the agent's START command, plus voice labels carried across recorder restarts.
+    out: an existing transcript to continue (after a crash), else a new one named by the time."""
+    out = out or NOTES / f"{datetime.now():%Y-%m-%d_%H%M}.md"
     (NOTES / ".log.txt").write_text("", encoding="utf-8")
     with (NOTES / ".err.txt").open("w") as le:
         p = subprocess.Popen([str(PYTHON), "-u", str(TOOL / "mic_notes.py"), "--model", "base", "--out", str(out),
@@ -241,7 +243,8 @@ def start_recording():
         p.stdin.close()
     except OSError:
         pass
-    VOICES.files.append(out)
+    if out not in VOICES.files:
+        VOICES.files.append(out)
     threading.Thread(target=VOICES.pump, args=(p.stdout, VOICES.gen), daemon=True).start()
     REC.write_text(f"{out}\n{p.pid}", encoding="utf-8")
     # No captions.py window by default; Windows Live Captions is the user's own choice (not read by the recorder).
@@ -633,6 +636,13 @@ class Watcher:
         except (OSError, ValueError):
             return
         if not pid_alive(pid):
+            if call_app():  # still in the call: continue that transcript
+                self.out, self.state, self.app = Path(out), "recording", "The"
+                self.show_rec()
+                self.respawn()
+            else:  # the call is over: hand the transcript to the Q&A and minutes
+                REC.unlink(missing_ok=True)
+                log(f"recording {Path(out).name} had ended while the watcher was down")
             return
 
         class Proc:  # the poll()/kill() subset of Popen the state machine uses
@@ -702,10 +712,35 @@ class Watcher:
         st = dict(kv.split("=", 1) for kv in VOICES.status.split() if "=" in kv)
         app = st.get("app") if st.get("app") not in (None, "None") else "the call app"
         text = {"on": f"Mic paused (muted in {app})", "unknown": "Mute not detected"}.get(st.get("mute"), "")
+        if self.state == "restarting":
+            text = "Recorder restarting"
         if self.rec_status.cget("text") != text:
             self.rec_status.config(text=text)
 
+    def restart(self, now):
+        """The recorder stopped on its own during the call: continue the same transcript, so one meeting
+        stays one file with one set of minutes. Crashing again and again (for example out of memory at
+        startup) waits RETRY_WAIT s between tries."""
+        self.restarts = [t for t in getattr(self, "restarts", []) if now - t < 120] + [now]
+        if len(self.restarts) > 3:
+            self.state, self.retry_at = "restarting", now + RETRY_WAIT
+            log(f"recorder keeps stopping, next try in {RETRY_WAIT} s")
+        else:
+            self.respawn()
+
+    def respawn(self):
+        with self.out.open("a", encoding="utf-8") as f:
+            f.write(f"> Recorder restarted at {datetime.now():%H:%M:%S}\n")
+        self.out, self.proc = start_recording(self.out)
+        self.state = "recording"
+        log(f"recorder restarted into {self.out.name}")
+
     def stop_now(self):
+        if self.state == "restarting":  # no recorder running: just end the recording
+            log("Stop pressed while the recorder was restarting")
+            VOICES.forget()
+            self.finish()
+            return
         if self.state == "recording":
             log("Stop pressed, stopping")
             STOP.touch()
@@ -765,9 +800,11 @@ class Watcher:
                         tail = ""
                     if tail and n == ".err.txt":
                         log(f"recorder stderr: {tail!r}")
-                self.close_rec()
                 if not REC.exists():  # the recorder agent's STOP already cleaned up
+                    self.close_rec()
                     self.state, self.out, self.proc = "declined" if app else "idle", None, None
+                elif app or (self.free_since and now - self.free_since < REC_GRACE):  # still in the call
+                    self.restart(now)
                 else:
                     self.finish()
             elif not app and now - self.free_since >= REC_GRACE:
@@ -775,6 +812,13 @@ class Watcher:
                 STOP.touch()
                 VOICES.forget()
                 self.state, self.stop_at = "stopping", now
+        elif self.state == "restarting":
+            if not app and now - self.free_since >= REC_GRACE:
+                log(f"{self.app} call gone for {REC_GRACE} s, ending the recording")
+                VOICES.forget()
+                self.finish()
+            elif now >= self.retry_at:
+                self.respawn()
         elif self.state == "stopping":
             if self.proc.poll() is not None:
                 self.finish()

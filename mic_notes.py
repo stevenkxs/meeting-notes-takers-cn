@@ -13,6 +13,10 @@ transcription thread, so Mic and Speaker never wait for each other.
 Usage:  python mic_notes.py [--model base] [--chunk 6] [--pause 0.4] [--language zh] [--no-speaker] [--save-audio] [--out notes/<timestamp>.md]
 Stop with Ctrl+C, or by creating notes/.stop. Audio stays local (Whisper runs on this machine).
 """
+import os
+# numpy's OpenBLAS reserves a ~30 MB buffer per CPU core at import (about 420 MB on this 14-core PC) for
+# matrix maths the recorder never does; one thread keeps it at about 20 MB. Must be set before numpy loads.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import call_audio  # first: sets COM to multi-threaded before anything else imports comtypes
 import argparse
 import collections
@@ -70,6 +74,7 @@ p.add_argument("--them-engine", choices=("livecaptions", "whisper"), default="wh
                help="whisper (default): transcribe the speaker audio itself, so Windows Live Captions can be "
                     "on or off; livecaptions: read the Live Captions window instead (falls back to Whisper)")
 p.add_argument("--no-speaker-id", action="store_true", help="do not label lines by voice (A, B...) or drop echo")
+p.add_argument("--workers", type=int, default=2, help="Whisper workers (each holds its own buffers)")
 p.add_argument("--voices-stdin", action="store_true",
                help="used by call_watcher.py: read earlier voices of this call from stdin, print updates as VOICE lines")
 args = p.parse_args()
@@ -104,7 +109,7 @@ if not out.exists():
     out.write_text(f"# Meeting notes {datetime.now():%Y-%m-%d %H:%M}\n\n", encoding="utf-8")
 print(f"Loading Whisper '{args.model}'...")
 # int8 on CPU; num_workers=2 lets the Mic and Speaker threads transcribe in parallel.
-model = WhisperModel(args.model, device="cpu", compute_type="int8", num_workers=2)
+model = WhisperModel(args.model, device="cpu", compute_type="int8", num_workers=args.workers)
 # Team acronyms (Known table of the minutes agent) bias Whisper toward the right spelling.
 HOTWORDS = glossary_hotwords(Path.home() / ".kiro" / "agents" / "meeting-minutes-cn.md") or None
 if HOTWORDS:
