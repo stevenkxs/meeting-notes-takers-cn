@@ -7,6 +7,8 @@ Devices: every output device is captured, and the one that is playing is followe
 the call app (Zoom, Slack, Teams) has open, else the Windows default; Windows' device notices make the
 recorder switch when that changes (call_audio.py). While you are muted in the call app the mic is paused.
 A mic piece that sounds like what the speakers played at that moment is echo and is dropped.
+In a Slack huddle with captions on, Slack's captions are the transcript instead, with each person's name
+(slack_captions.py); Whisper takes over again when captions are turned off.
 Each phrase is transcribed as soon as the speaker pauses (--pause), or after --chunk seconds
 of continuous speech, so captions trail speech by a few seconds. Each source has its own
 transcription thread, so Mic and Speaker never wait for each other.
@@ -20,9 +22,11 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import call_audio  # first: sets COM to multi-threaded before anything else imports comtypes
 import argparse
 import collections
+import difflib
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -53,6 +57,11 @@ MERGE_MAX = 24  # seconds of queued audio merged into one transcription when beh
 # other side makes a mixed piece, which is kept. Upgrade path: real echo cancellation (WebRTC AEC).
 ECHO_SAME = 0.5
 ECHO_PAD = 0.5
+# Second echo check, on words: the mic heard the speakers through the room, so its voice differs, but its
+# words are the Speaker line's words (30 Dec test: "Now I could have also put power query down here" twice).
+# A mic line is echo when ECHO_WORDS of its words appear in order in Speaker lines of the same time +-ECHO_SPAN s.
+ECHO_WORDS = 0.6
+ECHO_SPAN = 6.0
 SPEAKER_HOLD = 1.0  # another output device takes over only after the followed one is quiet this long
 # Redirected stdout defaults to the system code page (GBK here) and crashes on other scripts.
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -68,6 +77,7 @@ p.add_argument("--languages", default="en,zh",
 p.add_argument("--no-speaker", action="store_true", help="record the microphone only")
 p.add_argument("--mic", default=None, help="use the input device whose name contains this text (testing)")
 p.add_argument("--no-mute", action="store_true", help="keep recording the mic while muted in the call app")
+p.add_argument("--no-captions", action="store_true", help="never use Slack huddle captions as the transcript")
 p.add_argument("--save-audio", action="store_true",
                help="also save notes/audio/<name>_me.wav and _them.wav")
 p.add_argument("--them-engine", choices=("livecaptions", "whisper"), default="whisper",
@@ -219,6 +229,10 @@ spk_hist = collections.deque()  # (capture time, chunk) of the followed speaker 
 spk_lock = threading.Lock()  # the Mic thread reads spk_hist while the main loop appends
 spk = {"dev": None, "loud": 0.0}
 mute = None if args.no_mute else call_audio.MuteWatch(hint=lambda: cap.app)
+captions = None
+if not args.no_captions:
+    import slack_captions
+    captions = slack_captions.CaptionWatch(lambda ts, name, text: write_line(ts, name, clean_text(text)))
 
 
 class Capture:
@@ -369,6 +383,33 @@ def is_echo(audio, start, end):
     return score >= ECHO_SAME
 
 
+spk_lines = collections.deque(maxlen=50)  # (start, end, text) of written Speaker lines, for the word check
+spk_done = [0.0]  # end time of the last speaker piece the Speaker thread has finished
+
+
+def words_echo(text, start, end):
+    """Are this mic line's words what the speakers said at that time? Waits up to 4 s for the Speaker
+    thread to finish the same moment, since both sides are transcribed in parallel."""
+    if "Them" not in TRANSCRIBE:
+        return False
+    with spk_lock:
+        heard = any(start - ECHO_PAD <= t <= end + ECHO_PAD for t, _ in spk_hist)
+    if not heard:
+        return False
+    deadline = time.time() + 4
+    while spk_done[0] < end and time.time() < deadline:
+        time.sleep(0.2)
+    near = " ".join(t for a, b, t in list(spk_lines) if a - ECHO_SPAN <= end and b + ECHO_SPAN >= start)
+    mine = re.findall(r"\w+", text.lower())
+    if not mine or not near:
+        return False
+    m = difflib.SequenceMatcher(None, mine, re.findall(r"\w+", near.lower()), autojunk=False)
+    share = sum(b.size for b in m.get_matching_blocks()) / len(mine)
+    if share >= ECHO_WORDS:
+        print(f"[echo] words {share:.2f} dropped: {text[:60]}")
+    return share >= ECHO_WORDS
+
+
 def transcribe(audio):
     kw = dict(vad_filter=True, without_timestamps=True, hotwords=HOTWORDS)
     # vad_filter skips non-speech, which otherwise makes Whisper hallucinate slowly.
@@ -394,6 +435,8 @@ def transcriber(label):
                 done = True
                 break
             jobs.append(nxt)
+        if captions and captions.on:  # Slack captions are the transcript right now
+            continue
         if label == "Me":
             jobs = [j for j in jobs if not is_echo(j[1], j[0], j[2])]
             if not jobs:
@@ -405,6 +448,12 @@ def transcriber(label):
             text = transcribe(audio)
         except Exception as e:  # incl. MemoryError: drop this phrase, keep recording
             print(f"transcribe failed for {label} chunk, skipped: {e!r}")
+            continue
+        if label == "Them":
+            spk_done[0] = ended
+            if text:
+                spk_lines.append((ts, ended, text))
+        elif text and words_echo(text, ts, ended):
             continue
         if text and not hotword_only(text, HOTWORDS):
             # ponytail: a merged backlog piece gets one label even if two people spoke in it.
@@ -419,9 +468,11 @@ for t in threads:
     t.start()
 if mute:
     mute.start()
+if captions:
+    captions.start()
 cap.open()
 print(f"Listening (phrases end after {args.pause}s quiet, max {args.chunk}s) -> {out}  |  Ctrl+C to stop")
-last_mute, told, started_at = None, False, time.time()
+last_mute, told, started_at, last_caps = None, False, time.time(), False
 try:
     while True:
         if STOP.exists():  # external stop signal (used by the meeting-notes-takers-cn agent)
@@ -446,6 +497,10 @@ try:
                     note(f"Mic resumed at {datetime.now():%H:%M:%S}")
                 print(f"STATUS mute={'on' if m else 'off' if m is False else 'unknown'} app={mute.app}")
                 last_mute = m
+        if captions and captions.on != last_caps:
+            last_caps = captions.on
+            note(f"Using Slack captions from {datetime.now():%H:%M:%S}" if last_caps
+                 else f"Slack captions off at {datetime.now():%H:%M:%S}, transcribing with Whisper")
         try:
             take(audio_q.get(timeout=0.1))
         except queue.Empty:
@@ -465,6 +520,11 @@ except KeyboardInterrupt:
         work[label].put(None)  # let each thread finish its queue, then exit
     if lc_stop:
         lc_stop()  # writes the sentence still being spoken
+    if captions:
+        captions.stopped = True
+        captions.join(3)
+        for line in captions.tracker.flush():  # the caption turn still on screen
+            write_line(line[0], line[1], clean_text(line[2]))
     for t in threads:
         t.join()
     print(f"\nSaved: {out}")

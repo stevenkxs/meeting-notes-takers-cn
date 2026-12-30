@@ -1,4 +1,4 @@
-"""Live check of the 28 Dec case: the call plays through the laptop speakers (not the Windows default
+﻿"""Live check of the 28 Dec case: the call plays through the laptop speakers (not the Windows default
 output) and the laptop mic hears it. Plays Windows TTS voices through "Speakers (Realtek" while the
 recorder listens with the laptop mic. Expect [Speaker A]/[Speaker B] lines and no echo [Mic] lines.
 Writes only to a temp folder, deleted at the end. About 2 minutes, and it is audible.
@@ -41,7 +41,7 @@ if __name__ == "__main__":
     t, log = tmp / "t.md", tmp / "log.txt"
     with log.open("w") as lo:
         rec = subprocess.Popen([sys.executable, "-u", str(HERE / "mic_notes.py"), "--out", str(t), "--mic", MIC,
-                                "--no-mute"], cwd=HERE, stdout=lo, stderr=subprocess.STDOUT)
+                                "--no-mute", "--no-captions"], cwd=HERE, stdout=lo, stderr=subprocess.STDOUT)
     try:
         end = time.time() + 90
         while "Listening" not in log.read_text(encoding="utf-8", errors="replace"):

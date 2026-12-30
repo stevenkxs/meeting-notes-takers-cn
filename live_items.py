@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-LINE = re.compile(r"^- \*\*(\d\d:\d\d:\d\d)\*\* \[((?:Mic|Speaker)(?: \w+)?|Me|Them(?:: [^\]]+)?)\] (.+)$")  # [Mic A], [Speaker B]; older [Me]/[Them]
+LINE = re.compile(r"^- \*\*(\d\d:\d\d:\d\d)\*\* \[([^\]]+)\] (.+)$")  # [Mic A], [Speaker B], a Slack caption name; older [Me]/[Them]
 
 # ponytail: keyword heuristics, English + Mandarin. Misses indirect phrasing and catches some
 # chatter ("please" in small talk). Upgrade path: send each new line to a small local LLM.
